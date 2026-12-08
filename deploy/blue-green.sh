@@ -141,6 +141,12 @@ scheduler_slot() {
     fi
 }
 
+scheduler_owns_slot() {
+    local marker=$1 slot=$2
+    # 첫 블루그린 인계 전에는 마커 없이 레거시 app이 스케줄 작업을 실행
+    [[ $marker == "$slot" || ( $slot == app && ! -e $scheduler_file && ! -L $scheduler_file ) ]]
+}
+
 stage_scheduler_marker() {
     local marker
     marker=$(mktemp "$scheduler_file.XXXXXX") || return 1
@@ -242,8 +248,7 @@ rollback() {
     if [[ $switch_started == true ]]; then
         local previous_workers
         if ! health "$active_port"; then
-            # 강제 종료로 인계가 끊긴 경우 마커가 가리키는 기존 컨테이너를 복구
-            if [[ $resuming != true || $current_scheduler != "$active" ]] ||
+            if [[ $resuming != true ]] || ! scheduler_owns_slot "$current_scheduler" "$active" ||
                 ! "${compose[@]}" --profile blue-green start "$active" ||
                 ! wait_until 180 health "$active_port"; then
                 echo "The previous slot is unavailable. The pending deployment was kept." >&2
