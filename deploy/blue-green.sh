@@ -3,13 +3,15 @@ set -Eeuo pipefail
 
 : "${DEPLOY_IMAGE:?Set DEPLOY_IMAGE to the published image digest}"
 : "${HEALTH_CHECK_URL:?Set HEALTH_CHECK_URL to the public API HTTPS health check URL}"
-[[ $DEPLOY_IMAGE =~ @sha256:[0-9a-f]{64}$ ]] || {
+image_pattern='^[^[:space:]@]+@sha256:[0-9a-f]{64}$'
+[[ $DEPLOY_IMAGE =~ $image_pattern ]] || {
     echo "DEPLOY_IMAGE must be pinned to a SHA-256 digest." >&2
     exit 1
 }
 export DEPLOY_IMAGE
 
 state_dir=.deploy
+pending_file=$state_dir/pending-switch
 upstream_file=/etc/nginx/yeogido-upstream.conf
 compose=(docker compose -f docker-compose.prod.yml)
 mkdir -p "$state_dir"
@@ -36,15 +38,25 @@ health() {
         jq -e '.status == "UP"' >/dev/null
 }
 
-proxy_routes_to() {
+proxy_port() {
     local headers
-    # Nginx는 업스트림이 오류를 반환해도 응답 헤더에 실제 연결 대상을 기록한다.
+    # 업스트림 오류 응답에서도 활성 포트 식별
     headers=$(curl --disable --noproxy '*' -sS --max-time 3 -D - -o /dev/null \
         http://127.0.0.1:18080/actuator/health) || return 1
-    tr -d '\r' <<< "$headers" | awk -v expected="127.0.0.1:$1" '
-        tolower($1) == "x-yeogido-upstream:" && $2 == expected { found = 1 }
-        END { exit !found }
+    tr -d '\r' <<< "$headers" | awk '
+        tolower($1) == "x-yeogido-upstream:" {
+            if (++found != 1 || NF != 2 || $2 !~ /^127\.0\.0\.1:(8080|8081|8082)$/) {
+                exit 1
+            }
+            split($2, upstream, ":")
+        }
+        END { if (found != 1 || !upstream[2]) exit 1; print upstream[2] }
     '
+}
+
+proxy_routes_to() {
+    local port
+    port=$(proxy_port) && [[ $port == "$1" ]]
 }
 
 api_slot() {
@@ -75,10 +87,17 @@ public_api_routes_to() {
     slot=$(api_slot "$public_api_url") && [[ $slot == "$1" ]]
 }
 
+write_route() {
+    local staged=$upstream_file.next
+    # ShellCheck 0.11의 재시도 루프 함수 정의 오탐 방지
+    # shellcheck disable=SC2218
+    route "$1" | sudo -n tee "$staged" >/dev/null &&
+        sudo -n chmod -- 0644 "$staged" &&
+        sudo -n mv -fT -- "$staged" "$upstream_file"
+}
+
 set_route() {
-    route "$1" | sudo -n tee "$upstream_file" >/dev/null &&
-        sudo -n nginx -t &&
-        sudo -n nginx -s reload
+    write_route "$1" && sudo -n nginx -t && sudo -n nginx -s reload
 }
 
 wait_until() {
@@ -117,51 +136,63 @@ activate_scheduler() {
     mv -f "$marker" "$state_dir/active-slot"
 }
 
-sudo -n nginx -T | awk -v include_path="$upstream_file;" '
-    $1 == "include" && $2 == include_path { includes++ }
-    END { exit !(includes >= 2) }
-' || fail "Include $upstream_file in the API and loopback health locations."
-case "$(cat "$upstream_file")" in
-    "$(route 8080)") active=app; active_port=8080; next=app-blue; next_port=8081 ;;
-    "$(route 8081)") active=app-blue; active_port=8081; next=app-green; next_port=8082 ;;
-    "$(route 8082)") active=app-green; active_port=8082; next=app-blue; next_port=8081 ;;
-    *) fail "Unexpected Nginx upstream in $upstream_file." ;;
-esac
-proxy_routes_to "$active_port" || fail "Nginx is not serving the configured upstream."
-wait_until 90 workers_drained || fail "Previous Nginx workers are still draining."
-recovery=false
-active_api_slot=
-if public_slot=$(api_slot "$public_api_url"); then
-    active_api_slot=$(api_slot "http://127.0.0.1:$active_port$api_path") ||
-        fail "The active slot did not return a valid API probe response."
-    if [[ -z $active_api_slot ]]; then
-        # 마커 도입 이전 버전은 다른 API 컨테이너가 실행 중이면 공개 응답의 출처를 구분할 수 없다.
-        running_apps=$("${compose[@]}" --profile blue-green ps --services app app-blue app-green)
-        [[ $running_apps == "$active" ]] ||
-            fail "Cannot verify the public API without a slot marker while another app may be serving."
-    else
-        [[ $active_api_slot == "$active" ]] || fail "The active port returned an unexpected API slot."
+reconcile_route() {
+    local configured_route
+    configured_route=$(cat "$upstream_file")
+    if [[ $configured_route != "$(route "$live_port")" ]]; then
+        case "$configured_route" in
+            "$(route 8080)"|"$(route 8081)"|"$(route 8082)"|'') ;;
+            *) fail "Unexpected Nginx upstream in $upstream_file." ;;
+        esac
+        echo "Restoring the upstream file to the live Nginx port $live_port."
+        write_route "$live_port"
     fi
-    [[ $public_slot == "$active_api_slot" ]] || fail "The public API is not serving the active slot."
-elif [[ $? == "$api_unavailable" ]]; then
-    running_candidate=$("${compose[@]}" --profile blue-green ps --services "$next")
-    [[ -z $running_candidate ]] || fail "Cannot recreate a running candidate without verifying public API routing."
-    recovery=true
-    echo "The public API is unavailable. Starting a recovery deployment."
-else
-    fail "The public API is not serving the active slot."
-fi
-redis=$("${compose[@]}" ps -q redis)
-[[ -n $redis && $(docker inspect -f '{{.State.Health.Status}}' "$redis") == healthy ]] ||
-    fail "The existing Compose Redis must be healthy."
+    sudo -n nginx -T | awk -v include_path="$upstream_file;" '
+        $1 == "include" && $2 == include_path { includes++ }
+        END { exit !(includes >= 2) }
+    ' || fail "Include $upstream_file in the API and loopback health locations."
+}
 
-switch_started=false
-candidate_started=false
+record_deployment() {
+    local marker
+    marker=$(mktemp "$state_dir/pending-switch.XXXXXX")
+    printf '%s %s %s\n' "$active_port" "${active_api_slot:--}" "$DEPLOY_IMAGE" > "$marker"
+    mv -f "$marker" "$pending_file"
+}
+
+prepare_deployment() {
+    local public_slot running_apps running_candidate
+    if public_slot=$(api_slot "$public_api_url"); then
+        active_api_slot=$(api_slot "http://127.0.0.1:$active_port$api_path") ||
+            fail "The active slot did not return a valid API probe response."
+        if [[ -z $active_api_slot ]]; then
+            # 슬롯 마커 미지원 버전의 공개 API 응답 출처 확인
+            running_apps=$("${compose[@]}" --profile blue-green ps --services app app-blue app-green)
+            [[ $running_apps == "$active" ]] ||
+                fail "Cannot verify the public API without a slot marker while another app may be serving."
+        else
+            [[ $active_api_slot == "$active" ]] || fail "The active port returned an unexpected API slot."
+        fi
+        [[ $public_slot == "$active_api_slot" ]] || fail "The public API is not serving the active slot."
+    elif [[ $? == "$api_unavailable" ]]; then
+        running_candidate=$("${compose[@]}" --profile blue-green ps --services "$next")
+        [[ -z $running_candidate ]] || fail "Cannot recreate a running candidate without verifying public API routing."
+        recovery=true
+        echo "The public API is unavailable. Starting a recovery deployment."
+    else
+        fail "The public API is not serving the active slot."
+    fi
+}
+
 rollback() {
     local status=$?
     trap - EXIT
     if [[ $switch_started == true ]]; then
         local previous_workers
+        if [[ $resuming == true ]] && ! health "$active_port"; then
+            echo "The previous slot is unavailable. The pending deployment was kept." >&2
+            exit "$status"
+        fi
         previous_workers=$(worker_pids)
         if ! set_route "$active_port" || ! wait_until 20 proxy_routes_to "$active_port" ||
             ! wait_until 20 public_api_routes_to "$active_api_slot" ||
@@ -175,44 +206,116 @@ rollback() {
             exit "$status"
         fi
     fi
-    if [[ $candidate_started == true ]]; then
-        "${compose[@]}" stop "$next" || true
+    if [[ $resuming == true && $switch_started == false ]] &&
+        { [[ -z $active_api_slot ]] || ! public_api_routes_to "$active_api_slot"; }; then
+        echo "The public API route could not be verified. The pending deployment was kept." >&2
+        exit "$status"
     fi
+    if [[ $candidate_started == true ]]; then
+        "${compose[@]}" stop "$next" || exit "$status"
+    fi
+    rm -f -- "$pending_file"
     exit "$status"
 }
-trap rollback EXIT
+
 trap 'exit 130' INT
 trap 'exit 143' TERM
+requested_image=$DEPLOY_IMAGE
 
-# 공개 경로를 검증한 경우에만 이전 배포 컨테이너를 정리한다.
-if [[ $recovery == false && $active != app ]]; then
-    "${compose[@]}" stop app "$next"
-    activate_scheduler "$active"
-fi
-"${compose[@]}" pull "$next"
-candidate_started=true
-"${compose[@]}" up -d --no-deps --force-recreate --pull never "$next"
-wait_until 180 health "$next_port" || fail "Candidate failed its health check."
+# ShellCheck 0.11의 재시도 루프 함수 정의 오탐 방지
+# shellcheck disable=SC2218
+while :; do
+    wait_until 90 workers_drained || fail "Previous Nginx workers are still draining."
+    live_port=$(proxy_port) || fail "Could not identify the live Nginx upstream."
+    active_port=$live_port
+    active_api_slot=
+    resuming=false
+    recovery=false
+    candidate_started=false
+    switch_started=false
 
-# 전환 전 요청을 처리 중인 Nginx 워커의 종료 확인을 위한 PID 기록
-previous_workers=$(worker_pids)
-[[ -n $previous_workers ]] || fail "Nginx worker processes were not found."
-switch_started=true
-set_route "$next_port"
-wait_until 20 proxy_routes_to "$next_port" || fail "Nginx did not switch to the candidate."
-wait_until 20 public_api_routes_to "$next" || fail "The public API did not switch to the candidate."
-wait_until 90 workers_exited "$previous_workers" || fail "Old Nginx workers did not drain."
-if ! proxy_routes_to "$next_port" || ! health "$next_port"; then
-    fail "Candidate failed after the Nginx switch."
-fi
-public_api_routes_to "$next" || fail "The public API stopped serving the candidate after the Nginx switch."
+    if [[ -f $pending_file ]]; then
+        read -r active_port recorded_slot recorded_image extra < "$pending_file" ||
+            fail "Could not read the pending deployment."
+        [[ -z $extra && $recorded_image =~ $image_pattern ]] || fail "Invalid pending deployment."
+        resuming=true
+        export DEPLOY_IMAGE=$recorded_image
+    fi
+    case "$active_port" in
+        8080) active=app; next=app-blue; next_port=8081 ;;
+        8081) active=app-blue; next=app-green; next_port=8082 ;;
+        8082) active=app-green; next=app-blue; next_port=8081 ;;
+        *) fail "Unexpected previous upstream port $active_port." ;;
+    esac
+    if [[ $resuming == true ]]; then
+        [[ $recorded_slot == - || ( $active != app && $recorded_slot == "$active" ) ]] ||
+            fail "Invalid previous API slot in the pending deployment."
+        [[ $live_port == "$active_port" || $live_port == "$next_port" ]] ||
+            fail "The live upstream does not match the pending deployment."
+        active_api_slot=${recorded_slot#-}
+        echo "Resuming pending deployment from $active to $next."
+    fi
+    if [[ $resuming == false ]]; then
+        prepare_deployment
+    fi
+    reconcile_route
+    redis=$("${compose[@]}" ps -q redis)
+    [[ -n $redis && $(docker inspect -f '{{.State.Health.Status}}' "$redis") == healthy ]] ||
+        fail "The existing Compose Redis must be healthy."
 
-# 요청 전환 완료 후 구버전 정리 실패 시에도 새 경로 유지
-trap - EXIT
-previous_apps=("$active")
-if [[ $recovery == true && $active != app ]]; then
-    previous_apps+=(app)
-fi
-"${compose[@]}" stop "${previous_apps[@]}"
-activate_scheduler "$next"
-echo "Deployment complete. $next is serving traffic on $next_port."
+    candidate=
+    if [[ $resuming == true ]]; then
+        candidate=$("${compose[@]}" --profile blue-green ps -q "$next")
+        if [[ -n $candidate ]]; then
+            [[ $(docker inspect -f '{{.Config.Image}}' "$candidate") == "$DEPLOY_IMAGE" ]] ||
+                fail "The running candidate does not match the pending image."
+            candidate_started=true
+        fi
+    else
+        # 공개 API 경로 검증 후 이전 배포 컨테이너 사전 정리
+        if [[ $recovery == false && $active != app ]]; then
+            "${compose[@]}" stop app "$next"
+            activate_scheduler "$active"
+        fi
+        record_deployment
+    fi
+
+    trap rollback EXIT
+    if [[ $live_port == "$next_port" ]]; then
+        switch_started=true
+    fi
+    if [[ -z $candidate ]]; then
+        "${compose[@]}" pull "$next"
+        candidate_started=true
+        "${compose[@]}" up -d --no-deps --force-recreate --pull never "$next"
+    fi
+    wait_until 180 health "$next_port" || fail "Candidate failed its health check."
+
+    if [[ $switch_started == false ]]; then
+        previous_workers=$(worker_pids)
+        [[ -n $previous_workers ]] || fail "Nginx worker processes were not found."
+        switch_started=true
+        set_route "$next_port"
+        wait_until 20 proxy_routes_to "$next_port" || fail "Nginx did not switch to the candidate."
+        wait_until 20 public_api_routes_to "$next" || fail "The public API did not switch to the candidate."
+        wait_until 90 workers_exited "$previous_workers" || fail "Old Nginx workers did not drain."
+    fi
+    if ! proxy_routes_to "$next_port" || ! health "$next_port"; then
+        fail "Candidate failed after the Nginx switch."
+    fi
+    wait_until 20 public_api_routes_to "$next" || fail "The public API is not serving the candidate after the switch."
+
+    # 중단 후 검증 및 정리 재개를 위한 배포 기록 유지
+    trap - EXIT
+    previous_apps=("$active")
+    if [[ $active != app && ( $resuming == true || $recovery == true ) ]]; then
+        previous_apps+=(app)
+    fi
+    "${compose[@]}" stop "${previous_apps[@]}"
+    activate_scheduler "$next"
+    rm -f -- "$pending_file"
+    echo "Deployment complete. $next is serving traffic on $next_port."
+
+    [[ $DEPLOY_IMAGE != "$requested_image" ]] || break
+    export DEPLOY_IMAGE=$requested_image
+done
