@@ -29,6 +29,7 @@ fail() {
     fail "HEALTH_CHECK_URL must use the public API HTTPS origin."
 api_path=/api/v1/terms
 public_api_url="${BASH_REMATCH[1]}$api_path"
+api_unavailable=2
 
 health() {
     curl --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:$1/actuator/health" |
@@ -37,7 +38,8 @@ health() {
 
 proxy_routes_to() {
     local headers
-    headers=$(curl --noproxy '*' -fsS --max-time 3 -D - -o /dev/null \
+    # Nginx는 업스트림이 오류를 반환해도 응답 헤더에 실제 연결 대상을 기록한다.
+    headers=$(curl --disable --noproxy '*' -sS --max-time 3 -D - -o /dev/null \
         http://127.0.0.1:18080/actuator/health) || return 1
     tr -d '\r' <<< "$headers" | awk -v expected="127.0.0.1:$1" '
         tolower($1) == "x-yeogido-upstream:" && $2 == expected { found = 1 }
@@ -50,7 +52,11 @@ api_slot() {
     printf -v nonce '%04x%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
     headers=$(curl --disable --noproxy '*' -sS --max-time 3 -D - -o /dev/null -w '\n%{http_code}' \
         -- "$1?deploymentProbe=$nonce") || return 1
-    [[ ${headers##*$'\n'} == 200 ]] || return 1
+    case "${headers##*$'\n'}" in
+        200) ;;
+        502|503|504) return "$api_unavailable" ;;
+        *) return 1 ;;
+    esac
     tr -d '\r' <<< "$headers" | awk -v nonce="$nonce" '
         /^HTTP\// { markers = 0; invalid = 0; slot = "" }
         tolower($1) == "x-yeogido-deployment-probe:" {
@@ -61,7 +67,7 @@ api_slot() {
             slot = marker[1]
         }
         END { if (invalid) exit 1; print slot }
-    '
+    ' || return 1
 }
 
 public_api_routes_to() {
@@ -123,17 +129,28 @@ case "$(cat "$upstream_file")" in
 esac
 proxy_routes_to "$active_port" || fail "Nginx is not serving the configured upstream."
 wait_until 90 workers_drained || fail "Previous Nginx workers are still draining."
-active_api_slot=$(api_slot "http://127.0.0.1:$active_port$api_path") ||
-    fail "The active slot did not return a valid API probe response."
-if [[ -z $active_api_slot ]]; then
-    # 마커 도입 이전 버전은 다른 API 컨테이너가 실행 중이면 공개 응답의 출처를 구분할 수 없다.
-    running_apps=$("${compose[@]}" --profile blue-green ps --services app app-blue app-green)
-    [[ $running_apps == "$active" ]] ||
-        fail "Cannot verify the public API without a slot marker while another app may be serving."
+recovery=false
+active_api_slot=
+if public_slot=$(api_slot "$public_api_url"); then
+    active_api_slot=$(api_slot "http://127.0.0.1:$active_port$api_path") ||
+        fail "The active slot did not return a valid API probe response."
+    if [[ -z $active_api_slot ]]; then
+        # 마커 도입 이전 버전은 다른 API 컨테이너가 실행 중이면 공개 응답의 출처를 구분할 수 없다.
+        running_apps=$("${compose[@]}" --profile blue-green ps --services app app-blue app-green)
+        [[ $running_apps == "$active" ]] ||
+            fail "Cannot verify the public API without a slot marker while another app may be serving."
+    else
+        [[ $active_api_slot == "$active" ]] || fail "The active port returned an unexpected API slot."
+    fi
+    [[ $public_slot == "$active_api_slot" ]] || fail "The public API is not serving the active slot."
+elif [[ $? == "$api_unavailable" ]]; then
+    running_candidate=$("${compose[@]}" --profile blue-green ps --services "$next")
+    [[ -z $running_candidate ]] || fail "Cannot recreate a running candidate without verifying public API routing."
+    recovery=true
+    echo "The public API is unavailable. Starting a recovery deployment."
 else
-    [[ $active_api_slot == "$active" ]] || fail "The active port returned an unexpected API slot."
+    fail "The public API is not serving the active slot."
 fi
-public_api_routes_to "$active_api_slot" || fail "The public API is not serving the active slot."
 redis=$("${compose[@]}" ps -q redis)
 [[ -n $redis && $(docker inspect -f '{{.State.Health.Status}}' "$redis") == healthy ]] ||
     fail "The existing Compose Redis must be healthy."
@@ -167,8 +184,8 @@ trap rollback EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# 이전 배포 중단 시 예약 작업 중복 방지를 위한 구버전 정리
-if [[ $active != app ]]; then
+# 공개 경로를 검증한 경우에만 이전 배포 컨테이너를 정리한다.
+if [[ $recovery == false && $active != app ]]; then
     "${compose[@]}" stop app "$next"
     activate_scheduler "$active"
 fi
@@ -185,11 +202,17 @@ set_route "$next_port"
 wait_until 20 proxy_routes_to "$next_port" || fail "Nginx did not switch to the candidate."
 wait_until 20 public_api_routes_to "$next" || fail "The public API did not switch to the candidate."
 wait_until 90 workers_exited "$previous_workers" || fail "Old Nginx workers did not drain."
-proxy_routes_to "$next_port" || fail "Candidate failed after the Nginx switch."
+if ! proxy_routes_to "$next_port" || ! health "$next_port"; then
+    fail "Candidate failed after the Nginx switch."
+fi
 public_api_routes_to "$next" || fail "The public API stopped serving the candidate after the Nginx switch."
 
 # 요청 전환 완료 후 구버전 정리 실패 시에도 새 경로 유지
 trap - EXIT
-"${compose[@]}" stop "$active"
+previous_apps=("$active")
+if [[ $recovery == true && $active != app ]]; then
+    previous_apps+=(app)
+fi
+"${compose[@]}" stop "${previous_apps[@]}"
 activate_scheduler "$next"
 echo "Deployment complete. $next is serving traffic on $next_port."
