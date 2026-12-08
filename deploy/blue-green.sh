@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 : "${DEPLOY_IMAGE:?Set DEPLOY_IMAGE to the published image digest}"
+: "${HEALTH_CHECK_URL:?Set HEALTH_CHECK_URL to the public API HTTPS health check URL}"
 [[ $DEPLOY_IMAGE =~ @sha256:[0-9a-f]{64}$ ]] || {
     echo "DEPLOY_IMAGE must be pinned to a SHA-256 digest." >&2
     exit 1
@@ -24,6 +25,11 @@ fail() {
     exit 1
 }
 
+[[ $HEALTH_CHECK_URL =~ ^(https://[[:alnum:].-]+(:[0-9]{1,5})?)(/[^[:space:]]*)?$ ]] ||
+    fail "HEALTH_CHECK_URL must use the public API HTTPS origin."
+api_path=/api/v1/terms
+public_api_url="${BASH_REMATCH[1]}$api_path"
+
 health() {
     curl --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:$1/actuator/health" |
         jq -e '.status == "UP"' >/dev/null
@@ -37,6 +43,30 @@ proxy_routes_to() {
         tolower($1) == "x-yeogido-upstream:" && $2 == expected { found = 1 }
         END { exit !found }
     '
+}
+
+api_slot() {
+    local nonce headers
+    printf -v nonce '%04x%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
+    headers=$(curl --disable --noproxy '*' -sS --max-time 3 -D - -o /dev/null -w '\n%{http_code}' \
+        -- "$1?deploymentProbe=$nonce") || return 1
+    [[ ${headers##*$'\n'} == 200 ]] || return 1
+    tr -d '\r' <<< "$headers" | awk -v nonce="$nonce" '
+        /^HTTP\// { markers = 0; invalid = 0; slot = "" }
+        tolower($1) == "x-yeogido-deployment-probe:" {
+            if (++markers != 1 || NF != 2 || split($2, marker, ":") != 2 ||
+                marker[1] !~ /^app-(blue|green)$/ || marker[2] != nonce) {
+                invalid = 1
+            }
+            slot = marker[1]
+        }
+        END { if (invalid) exit 1; print slot }
+    '
+}
+
+public_api_routes_to() {
+    local slot
+    slot=$(api_slot "$public_api_url") && [[ $slot == "$1" ]]
 }
 
 set_route() {
@@ -93,6 +123,17 @@ case "$(cat "$upstream_file")" in
 esac
 proxy_routes_to "$active_port" || fail "Nginx is not serving the configured upstream."
 wait_until 90 workers_drained || fail "Previous Nginx workers are still draining."
+active_api_slot=$(api_slot "http://127.0.0.1:$active_port$api_path") ||
+    fail "The active slot did not return a valid API probe response."
+if [[ -z $active_api_slot ]]; then
+    # 마커 도입 이전 버전은 다른 API 컨테이너가 실행 중이면 공개 응답의 출처를 구분할 수 없다.
+    running_apps=$("${compose[@]}" --profile blue-green ps --services app app-blue app-green)
+    [[ $running_apps == "$active" ]] ||
+        fail "Cannot verify the public API without a slot marker while another app may be serving."
+else
+    [[ $active_api_slot == "$active" ]] || fail "The active port returned an unexpected API slot."
+fi
+public_api_routes_to "$active_api_slot" || fail "The public API is not serving the active slot."
 redis=$("${compose[@]}" ps -q redis)
 [[ -n $redis && $(docker inspect -f '{{.State.Health.Status}}' "$redis") == healthy ]] ||
     fail "The existing Compose Redis must be healthy."
@@ -105,11 +146,17 @@ rollback() {
     if [[ $switch_started == true ]]; then
         local previous_workers
         previous_workers=$(worker_pids)
-        if ! set_route "$active_port" || ! wait_until 20 proxy_routes_to "$active_port"; then
+        if ! set_route "$active_port" || ! wait_until 20 proxy_routes_to "$active_port" ||
+            ! wait_until 20 public_api_routes_to "$active_api_slot" ||
+            ! wait_until 90 workers_exited "$previous_workers" ||
+            ! public_api_routes_to "$active_api_slot"; then
             echo "Nginx rollback could not be verified. Both app slots were kept running." >&2
             exit "$status"
         fi
-        wait_until 90 workers_exited "$previous_workers" || exit "$status"
+        if [[ -z $active_api_slot ]]; then
+            echo "The previous app has no public API slot marker. Both app slots were kept running." >&2
+            exit "$status"
+        fi
     fi
     if [[ $candidate_started == true ]]; then
         "${compose[@]}" stop "$next" || true
@@ -136,8 +183,10 @@ previous_workers=$(worker_pids)
 switch_started=true
 set_route "$next_port"
 wait_until 20 proxy_routes_to "$next_port" || fail "Nginx did not switch to the candidate."
+wait_until 20 public_api_routes_to "$next" || fail "The public API did not switch to the candidate."
 wait_until 90 workers_exited "$previous_workers" || fail "Old Nginx workers did not drain."
 proxy_routes_to "$next_port" || fail "Candidate failed after the Nginx switch."
+public_api_routes_to "$next" || fail "The public API stopped serving the candidate after the Nginx switch."
 
 # 요청 전환 완료 후 구버전 정리 실패 시에도 새 경로 유지
 trap - EXIT
