@@ -12,6 +12,7 @@ export DEPLOY_IMAGE
 
 state_dir=.deploy
 pending_file=$state_dir/pending-switch
+scheduler_file=$state_dir/active-slot
 upstream_file=/etc/nginx/yeogido-upstream.conf
 compose=(docker compose -f docker-compose.prod.yml)
 mkdir -p "$state_dir"
@@ -128,12 +129,48 @@ workers_drained() {
         END { exit draining }'
 }
 
-activate_scheduler() {
+scheduler_slot() {
+    if [[ -e $scheduler_file || -L $scheduler_file ]]; then
+        [[ -f $scheduler_file ]] && cat -- "$scheduler_file"
+    fi
+}
+
+stage_scheduler_marker() {
     local marker
-    marker=$(mktemp "$state_dir/active-slot.XXXXXX")
-    printf '%s\n' "$1" > "$marker"
-    chmod 644 "$marker"
-    mv -f "$marker" "$state_dir/active-slot"
+    marker=$(mktemp "$scheduler_file.XXXXXX") || return 1
+    if ! printf '%s\n' "$1" > "$marker" || ! chmod 644 "$marker"; then
+        rm -f -- "$marker"
+        return 1
+    fi
+    printf '%s\n' "$marker"
+}
+
+activate_scheduler() {
+    local current marker
+    current=$(scheduler_slot) || return 1
+    [[ $current != "$1" ]] || return 0
+    marker=$(stage_scheduler_marker "$1") || return 1
+    if ! mv -fT -- "$marker" "$scheduler_file"; then
+        rm -f -- "$marker"
+        return 1
+    fi
+}
+
+restore_scheduler() {
+    local status=$? current
+    trap - EXIT
+    if current=$(scheduler_slot) && [[ $current != "$next" ]]; then
+        if [[ $previous_scheduler == app || ( -n $previous_scheduler && $current == "$previous_scheduler" ) ]]; then
+            if "${compose[@]}" --profile blue-green start "$previous_scheduler"; then
+                echo "Restarted the previous scheduler container $previous_scheduler." >&2
+            else
+                echo "Could not restart the previous scheduler container $previous_scheduler." >&2
+            fi
+        fi
+    fi
+    rm -f -- "$scheduler_marker" || true
+    echo "Scheduler handoff failed. The public route and pending deployment were kept." >&2
+    exit "$status"
 }
 
 reconcile_route() {
@@ -187,6 +224,10 @@ prepare_deployment() {
 rollback() {
     local status=$?
     trap - EXIT
+    if [[ $(scheduler_slot) == "$next" ]]; then
+        echo "The candidate owns scheduling. The pending deployment was kept." >&2
+        exit "$status"
+    fi
     if [[ $switch_started == true ]]; then
         local previous_workers
         if [[ $resuming == true ]] && ! health "$active_port"; then
@@ -305,14 +346,30 @@ while :; do
     fi
     wait_until 20 public_api_routes_to "$next" || fail "The public API is not serving the candidate after the switch."
 
-    # 중단 후 검증 및 정리 재개를 위한 배포 기록 유지
+    # 공개 API 전환 이후 스케줄러 인계 및 배포 기록 유지
     trap - EXIT
     previous_apps=("$active")
     if [[ $active != app && ( $resuming == true || $recovery == true ) ]]; then
         previous_apps+=(app)
     fi
-    "${compose[@]}" stop "${previous_apps[@]}"
-    activate_scheduler "$next"
+    current_scheduler=$(scheduler_slot) || fail "Could not read the scheduler slot in $scheduler_file."
+    if [[ $current_scheduler == "$next" ]]; then
+        "${compose[@]}" stop "${previous_apps[@]}"
+    else
+        running_previous=$("${compose[@]}" --profile blue-green ps --status running --services "${previous_apps[@]}")
+        previous_scheduler=
+        if [[ $current_scheduler == "$active" && $'\n'$running_previous$'\n' == *$'\n'"$active"$'\n'* ]]; then
+            previous_scheduler=$active
+        elif [[ $'\n'$running_previous$'\n' == *$'\n'app$'\n'* ]]; then
+            previous_scheduler=app
+        fi
+        scheduler_marker=$(stage_scheduler_marker "$next") ||
+            fail "Could not prepare the scheduler marker. The pending deployment was kept."
+        trap restore_scheduler EXIT
+        "${compose[@]}" stop "${previous_apps[@]}"
+        mv -fT -- "$scheduler_marker" "$scheduler_file"
+        trap - EXIT
+    fi
     rm -f -- "$pending_file"
     echo "Deployment complete. $next is serving traffic on $next_port."
 
