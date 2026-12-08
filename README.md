@@ -127,20 +127,18 @@ Merge
 ### CD
 
 ```text
-develop Merge
-      ↓
-Docker Image Build
-      ↓
-Docker Hub Push
-      ↓
-EC2 Pull
-      ↓
-Deploy
+main Merge
+    ↓
+Docker Image Build & Push
+    ↓
+EC2에서 새 컨테이너 시작
+    ↓
+헬스 체크
+    ↓
+Nginx 트래픽 전환
 ```
 
-현재는 빠른 개발과 QA를 위해 `develop` 브랜치에 Merge되면 개발 서버로 자동 배포합니다.
-
-`main` 브랜치에는 개발 및 QA를 거쳐 안정성이 확인된 코드만 반영합니다.
+`main`에 변경이 반영되면 GitHub Actions가 EC2에 블루 그린 방식으로 배포합니다. 새 버전의 헬스 체크가 통과하면 Nginx가 트래픽을 전환하고, 기존 요청 처리가 끝나면 구버전을 종료합니다. 전환 검증에 실패하면 기존 버전으로 돌아갑니다.
 
 ---
 
