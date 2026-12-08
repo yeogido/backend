@@ -405,3 +405,7 @@ while :; do
     [[ $DEPLOY_IMAGE != "$requested_image" ]] || break
     export DEPLOY_IMAGE=$requested_image
 done
+
+if ! docker image prune --all --force --filter 'label=com.yeogido.backend.release=true'; then
+    echo "Deployment succeeded, but unused release images could not be pruned." >&2
+fi
