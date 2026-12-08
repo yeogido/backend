@@ -222,17 +222,26 @@ prepare_deployment() {
 }
 
 rollback() {
-    local status=$?
+    local status=$? current_scheduler
     trap - EXIT
-    if [[ $(scheduler_slot) == "$next" ]]; then
+    if ! current_scheduler=$(scheduler_slot); then
+        echo "Could not read the scheduler slot. The pending deployment was kept." >&2
+        exit "$status"
+    fi
+    if [[ $current_scheduler == "$next" ]]; then
         echo "The candidate owns scheduling. The pending deployment was kept." >&2
         exit "$status"
     fi
     if [[ $switch_started == true ]]; then
         local previous_workers
         if ! health "$active_port"; then
-            echo "The previous slot is unavailable. The pending deployment was kept." >&2
-            exit "$status"
+            # 강제 종료로 인계가 끊긴 경우 마커가 가리키는 기존 컨테이너를 복구
+            if [[ $resuming != true || $current_scheduler != "$active" ]] ||
+                ! "${compose[@]}" --profile blue-green start "$active" ||
+                ! wait_until 180 health "$active_port"; then
+                echo "The previous slot is unavailable. The pending deployment was kept." >&2
+                exit "$status"
+            fi
         fi
         previous_workers=$(worker_pids)
         if ! set_route "$active_port" || ! wait_until 20 proxy_routes_to "$active_port" ||
