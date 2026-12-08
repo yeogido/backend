@@ -230,7 +230,7 @@ rollback() {
     fi
     if [[ $switch_started == true ]]; then
         local previous_workers
-        if [[ $resuming == true ]] && ! health "$active_port"; then
+        if ! health "$active_port"; then
             echo "The previous slot is unavailable. The pending deployment was kept." >&2
             exit "$status"
         fi
