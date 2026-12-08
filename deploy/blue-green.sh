@@ -255,6 +255,13 @@ rollback() {
                 exit "$status"
             fi
         fi
+        if [[ -z $active_api_slot && $active != app ]]; then
+            if ! active_api_slot=$(api_slot "http://127.0.0.1:$active_port$api_path") ||
+                [[ $active_api_slot != "$active" ]]; then
+                echo "The previous slot did not return a valid API probe response. The pending deployment was kept." >&2
+                exit "$status"
+            fi
+        fi
         previous_workers=$(worker_pids)
         if ! set_route "$active_port" || ! wait_until 20 proxy_routes_to "$active_port" ||
             ! wait_until 20 public_api_routes_to "$active_api_slot" ||
