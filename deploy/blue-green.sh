@@ -10,6 +10,17 @@ image_pattern='^[^[:space:]@]+@sha256:[0-9a-f]{64}$'
 }
 export DEPLOY_IMAGE
 
+fail() {
+    echo "$*" >&2
+    exit 1
+}
+
+replace_pending=false
+if (( $# > 0 )); then
+    [[ $# == 1 && $1 == --replace-pending ]] || fail "Usage: bash deploy/blue-green.sh [--replace-pending]"
+    replace_pending=true
+fi
+
 state_dir=.deploy
 pending_file=$state_dir/pending-switch
 scheduler_file=$state_dir/active-slot
@@ -21,11 +32,6 @@ flock -n 9 || { echo "A deployment is already running." >&2; exit 1; }
 
 route() {
     printf 'proxy_pass http://127.0.0.1:%s;\n' "$1"
-}
-
-fail() {
-    echo "$*" >&2
-    exit 1
 }
 
 [[ $HEALTH_CHECK_URL =~ ^(https://[[:alnum:].-]+(:[0-9]{1,5})?)(/[^[:space:]]*)?$ ]] ||
@@ -204,14 +210,15 @@ prepare_deployment() {
             fail "The active slot did not return a valid API probe response."
         if [[ -z $active_api_slot ]]; then
             # 슬롯 마커 미지원 버전의 공개 API 응답 출처 확인
-            running_apps=$("${compose[@]}" --profile blue-green ps --services app app-blue app-green)
-            [[ $running_apps == "$active" ]] ||
+            running_apps=$("${compose[@]}" --profile blue-green ps --all --format '{{.Service}} {{.State}}' \
+                app app-blue app-green | awk '$2 != "created" && $2 != "exited"')
+            [[ $running_apps == "$active running" ]] ||
                 fail "Cannot verify the public API without a slot marker while another app may be serving."
         else
             [[ $active_api_slot == "$active" ]] || fail "The active port returned an unexpected API slot."
         fi
         [[ $public_slot == "$active_api_slot" ]] || fail "The public API is not serving the active slot."
-    elif [[ $? == "$api_unavailable" ]]; then
+    elif [[ $? == "$api_unavailable" && $replace_pending == false ]]; then
         running_candidate=$("${compose[@]}" --profile blue-green ps --services "$next")
         [[ -z $running_candidate ]] || fail "Cannot recreate a running candidate without verifying public API routing."
         recovery=true
@@ -303,10 +310,23 @@ while :; do
         [[ $live_port == "$active_port" || $live_port == "$next_port" ]] ||
             fail "The live upstream does not match the pending deployment."
         active_api_slot=${recorded_slot#-}
-        echo "Resuming pending deployment from $active to $next."
     fi
-    if [[ $resuming == false ]]; then
+    if [[ $replace_pending == true ]]; then
+        [[ $resuming == true ]] || fail "There is no pending deployment to replace."
+        [[ $requested_image != "$DEPLOY_IMAGE" ]] || fail "Set DEPLOY_IMAGE to a different digest to replace the pending deployment."
+        [[ $live_port == "$active_port" ]] || fail "Nginx is routing to the candidate. The pending deployment was kept."
+        current_scheduler=$(scheduler_slot) || fail "Could not read the scheduler slot. The pending deployment was kept."
+        [[ -z $current_scheduler || $current_scheduler == "$active" ]] ||
+            fail "The previous slot does not own scheduling. The pending deployment was kept."
+        health "$active_port" || fail "The previous slot is unavailable. The pending deployment was kept."
         prepare_deployment
+        resuming=false
+        export DEPLOY_IMAGE=$requested_image
+        echo "Replacing the pending deployment with the requested digest."
+    elif [[ $resuming == false ]]; then
+        prepare_deployment
+    else
+        echo "Resuming pending deployment from $active to $next."
     fi
     reconcile_route
     redis=$("${compose[@]}" ps -q redis)
