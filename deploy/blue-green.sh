@@ -171,16 +171,16 @@ activate_scheduler() {
 restore_scheduler() {
     local status=$? current
     trap - EXIT
-    if current=$(scheduler_slot) && [[ $current != "$next" ]]; then
-        if [[ $previous_scheduler == app || ( -n $previous_scheduler && $current == "$previous_scheduler" ) ]]; then
-            if "${compose[@]}" --profile blue-green start "$previous_scheduler"; then
-                echo "Restarted the previous scheduler container $previous_scheduler." >&2
-            else
-                echo "Could not restart the previous scheduler container $previous_scheduler." >&2
-            fi
+    if [[ -n $previous_scheduler ]] && current=$(scheduler_slot) && [[ $current == "$current_scheduler" ]]; then
+        if "${compose[@]}" --profile blue-green start "$previous_scheduler"; then
+            echo "Restarted the previous scheduler container $previous_scheduler." >&2
+        else
+            echo "Could not restart the previous scheduler container $previous_scheduler." >&2
         fi
     fi
-    rm -f -- "$scheduler_marker" || true
+    if [[ -n $scheduler_marker ]]; then
+        rm -f -- "$scheduler_marker" || true
+    fi
     echo "Scheduler handoff failed. The public route and pending deployment were kept." >&2
     exit "$status"
 }
@@ -390,16 +390,21 @@ while :; do
     if [[ $current_scheduler == "$next" ]]; then
         "${compose[@]}" stop "${previous_apps[@]}"
     else
-        running_previous=$("${compose[@]}" --profile blue-green ps --status running --services "${previous_apps[@]}")
         previous_scheduler=
-        if [[ $current_scheduler == "$active" && $'\n'$running_previous$'\n' == *$'\n'"$active"$'\n'* ]]; then
+        if [[ $resuming == true ]] && scheduler_owns_slot "$current_scheduler" "$active"; then
             previous_scheduler=$active
-        elif [[ $'\n'$running_previous$'\n' == *$'\n'app$'\n'* ]]; then
-            previous_scheduler=app
+        else
+            running_previous=$("${compose[@]}" --profile blue-green ps --status running --services "${previous_apps[@]}")
+            if [[ $current_scheduler == "$active" && $'\n'$running_previous$'\n' == *$'\n'"$active"$'\n'* ]]; then
+                previous_scheduler=$active
+            elif [[ $'\n'$running_previous$'\n' == *$'\n'app$'\n'* ]]; then
+                previous_scheduler=app
+            fi
         fi
+        scheduler_marker=
+        trap restore_scheduler EXIT
         scheduler_marker=$(stage_scheduler_marker "$next") ||
             fail "Could not prepare the scheduler marker. The pending deployment was kept."
-        trap restore_scheduler EXIT
         "${compose[@]}" stop "${previous_apps[@]}"
         mv -fT -- "$scheduler_marker" "$scheduler_file"
         trap - EXIT
