@@ -69,7 +69,10 @@ proxy_routes_to() {
 }
 
 api_slot() {
-    local nonce headers
+    local nonce headers allow_legacy=false
+    if [[ $1 == "$public_api_url" ]]; then
+        allow_legacy=true
+    fi
     printf -v nonce '%04x%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
     headers=$(curl --disable --noproxy '*' -sS --max-time 3 -D - -o /dev/null -w '\n%{http_code}' \
         -- "$1?deploymentProbe=$nonce") || return 1
@@ -78,22 +81,37 @@ api_slot() {
         502|503|504) return "$api_unavailable" ;;
         *) return 1 ;;
     esac
-    tr -d '\r' <<< "$headers" | awk -v nonce="$nonce" '
-        /^HTTP\// { markers = 0; invalid = 0; slot = "" }
-        tolower($1) == "x-yeogido-deployment-probe:" {
+    tr -d '\r' <<< "$headers" | awk -v nonce="$nonce" -v allow_legacy="$allow_legacy" '
+        /^HTTP\// { markers = legacy = invalid = 0; slot = ""; reading_headers = 1; next }
+        !NF { reading_headers = 0; next }
+        reading_headers && tolower($1) == "x-yeogido-deployment-probe:" {
             if (++markers != 1 || NF != 2 || split($2, marker, ":") != 2 ||
                 marker[1] !~ /^app-(blue|green)$/ || marker[2] != nonce) {
                 invalid = 1
             }
             slot = marker[1]
         }
-        END { if (invalid) exit 1; print slot }
+        reading_headers && allow_legacy == "true" && tolower($1) == "x-yeogido-legacy-deployment-probe:" {
+            if (++legacy != 1 || NF != 2 || $2 != "app:" nonce) invalid = 1
+        }
+        END {
+            if (invalid || (markers && legacy)) exit 1
+            print legacy ? "app" : slot
+        }
     ' || return 1
 }
 
 public_api_routes_to() {
     local slot
     slot=$(api_slot "$public_api_url") && [[ $slot == "$1" ]]
+}
+
+public_api_routes_to_previous() {
+    if [[ $active == app ]]; then
+        public_api_routes_to app
+    else
+        [[ $active_api_slot == "$active" ]] && public_api_routes_to "$active_api_slot"
+    fi
 }
 
 write_route() {
@@ -216,6 +234,9 @@ prepare_deployment() {
     if public_slot=$(api_slot "$public_api_url"); then
         active_api_slot=$(api_slot "http://127.0.0.1:$active_port$api_path") ||
             fail "The active slot did not return a valid API probe response."
+        if [[ $active == app && -z $active_api_slot && $public_slot == app ]]; then
+            return 0
+        fi
         if [[ -z $active_api_slot ]]; then
             # 슬롯 마커 미지원 버전의 공개 API 응답 출처 확인
             running_apps=$("${compose[@]}" --profile blue-green ps --all --format '{{.Service}} {{.State}}' \
@@ -270,19 +291,15 @@ rollback() {
         fi
         previous_workers=$(worker_pids)
         if ! set_route "$active_port" || ! wait_until 20 proxy_routes_to "$active_port" ||
-            ! wait_until 20 public_api_routes_to "$active_api_slot" ||
+            ! wait_until 20 public_api_routes_to_previous ||
             ! wait_until 90 workers_exited "$previous_workers" ||
-            ! public_api_routes_to "$active_api_slot"; then
+            ! public_api_routes_to_previous; then
             echo "Nginx rollback could not be verified. Both app slots were kept running." >&2
             exit "$status"
         fi
-        if [[ -z $active_api_slot ]]; then
-            echo "The previous app has no public API slot marker. Both app slots were kept running." >&2
-            exit "$status"
-        fi
     fi
-    if [[ $resuming == true && $switch_started == false ]] &&
-        { [[ -z $active_api_slot ]] || ! public_api_routes_to "$active_api_slot"; }; then
+    if [[ $switch_started == false && ( $resuming == true || $replace_pending == true ) ]] &&
+        { ! workers_drained || ! proxy_routes_to "$active_port" || ! public_api_routes_to_previous; }; then
         echo "The public API route could not be verified. The pending deployment was kept." >&2
         exit "$status"
     fi
@@ -386,6 +403,12 @@ while :; do
     fi
     if [[ $resuming == false ]]; then
         # 이미지와 공개 API 경로 검증 후 이전 배포 컨테이너 사전 정리
+        if [[ $replace_pending == true ]]; then
+            if ! workers_drained || ! proxy_routes_to "$active_port" || ! health "$active_port"; then
+                fail "The previous slot can no longer be verified. The pending deployment was kept."
+            fi
+            prepare_deployment
+        fi
         if [[ $recovery == false && $active != app ]]; then
             "${compose[@]}" stop app "$next"
             if [[ $shared_scheduling == false ]]; then

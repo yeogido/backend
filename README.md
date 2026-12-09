@@ -148,6 +148,12 @@ Nginx 트래픽 전환
 
 #### 실패한 대기 배포 교체
 
+레거시 `app`이 아직 공개 API를 처리하는 환경에서 실행 중인 후보를 교체하거나 정리하려면 Nginx 설정을 한 번 추가합니다.
+
+1. [맵 설정](deploy/nginx-legacy-probe-map.conf)을 `/etc/nginx/conf.d/yeogido-legacy-probe-map.conf`로 복사합니다. 이 파일은 `http` 컨텍스트에서 로드되어야 합니다.
+2. [헤더 설정](deploy/nginx-legacy-probe.conf)을 `/etc/nginx/snippets/yeogido-legacy-probe.conf`로 복사합니다. 공개 HTTPS `/api/v1/terms` 요청을 프록시하는 기존 `location`에 `include /etc/nginx/snippets/yeogido-legacy-probe.conf;`를 추가합니다. 해당 위치에서 적용되던 `add_header`와 `proxy_hide_header` 설정을 함께 유지합니다.
+3. `sudo nginx -t`로 확인한 뒤 `sudo nginx -s reload`를 실행합니다. 중간 프록시가 있으면 `deploymentProbe` 쿼리와 `X-Yeogido-Legacy-Deployment-Probe` 응답 헤더를 전달해야 합니다.
+
 기록된 이미지가 계속 실패하면 EC2에서 아래 명령으로 대기 중인 배포를 새 이미지 다이제스트로 교체할 수 있습니다. `HEALTH_CHECK_URL`에는 운영 배포와 같은 값을 사용합니다.
 
 ```bash
@@ -157,7 +163,7 @@ HEALTH_CHECK_URL='https://<운영 API 호스트>' \
 bash deploy/blue-green.sh --replace-pending
 ```
 
-스크립트는 Nginx가 이전 슬롯을 가리키고 이전 슬롯의 헬스와 공개 API 응답이 정상일 때 기록을 교체합니다. MySQL 락 도입 전에는 후보에 스케줄러 실행 권한이 넘어가지 않았는지도 확인합니다. 첫 블루그린 전환의 레거시 `app`은 슬롯 헤더를 보내지 않으므로, `app`만 실행 중이고 블루·그린 컨테이너가 없거나 생성·종료 상태일 때 기존 경로를 확인할 수 있습니다. 후보가 트래픽을 받을 가능성이 있거나 확인에 실패하면 기존 기록을 유지합니다.
+스크립트는 Nginx가 이전 슬롯을 가리키고 이전 슬롯의 헬스와 공개 API 응답이 정상일 때 기록을 교체합니다. MySQL 락 도입 전에는 후보에 스케줄러 실행 권한이 넘어가지 않았는지도 확인합니다. 첫 블루그린 전환에서 두 컨테이너가 실행 중이면, 새 요청값이 들어간 Nginx 응답 헤더로 레거시 `app`이 공개 요청을 처리 중임을 확인합니다. 헤더 설정이 없는 환경에서는 처음부터 `app`만 실행 중인 경우 기존 확인 경로를 사용할 수 있습니다. 후보가 트래픽을 받을 가능성이 있거나 확인에 실패하면 기존 기록을 유지합니다.
 
 ---
 
