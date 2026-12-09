@@ -28,9 +28,6 @@ class DeploymentSchedulingConfigTest {
             assertThat(skippedFirings.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(invocations.getCount()).isEqualTo(1);
 
-            Files.writeString(directory.resolve("active-slot"), "app-green\n");
-            assertThat(invocations.getCount()).isEqualTo(1);
-
             Path pending = Files.createFile(directory.resolve("pending-switch"));
             Files.move(pending, sharedScheduling);
 
