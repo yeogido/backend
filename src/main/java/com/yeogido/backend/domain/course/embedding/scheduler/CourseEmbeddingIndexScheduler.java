@@ -3,6 +3,7 @@ package com.yeogido.backend.domain.course.embedding.scheduler;
 import com.yeogido.backend.domain.course.embedding.service.CourseEmbeddingIndexService;
 import com.yeogido.backend.global.logging.ScheduledExecution;
 import lombok.RequiredArgsConstructor;
+import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -18,6 +19,7 @@ public class CourseEmbeddingIndexScheduler {
 
     @Scheduled(fixedDelayString = "${app.course-search.embedding.fixed-delay-ms:60000}",
             initialDelayString = "${app.course-search.embedding.initial-delay-ms:1000}")
+    @SchedulerLock(name = "course.embedding.index")
     public void indexCourses() {
         try (var execution = ScheduledExecution.start("course.embedding.index")) {
             try {

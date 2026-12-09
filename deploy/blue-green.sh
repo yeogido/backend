@@ -24,6 +24,8 @@ fi
 state_dir=.deploy
 pending_file=$state_dir/pending-switch
 scheduler_file=$state_dir/active-slot
+shared_scheduler_file=$state_dir/scheduling-shared
+scheduler_label='{{ if .Config.Labels }}{{ index .Config.Labels "com.yeogido.backend.scheduler" }}{{ end }}'
 upstream_file=/etc/nginx/yeogido-upstream.conf
 compose=(docker compose -f docker-compose.prod.yml)
 mkdir -p "$state_dir"
@@ -237,18 +239,22 @@ prepare_deployment() {
 rollback() {
     local status=$? current_scheduler
     trap - EXIT
-    if ! current_scheduler=$(scheduler_slot); then
-        echo "Could not read the scheduler slot. The pending deployment was kept." >&2
-        exit "$status"
-    fi
-    if [[ $current_scheduler == "$next" ]]; then
-        echo "The candidate owns scheduling. The pending deployment was kept." >&2
-        exit "$status"
+    [[ -f $pending_file ]] || exit "$status"
+    if [[ $shared_scheduling == false ]]; then
+        if ! current_scheduler=$(scheduler_slot); then
+            echo "Could not read the scheduler slot. The pending deployment was kept." >&2
+            exit "$status"
+        fi
+        if [[ $current_scheduler == "$next" ]]; then
+            echo "The candidate owns scheduling. The pending deployment was kept." >&2
+            exit "$status"
+        fi
     fi
     if [[ $switch_started == true ]]; then
         local previous_workers
         if ! health "$active_port"; then
-            if [[ $resuming != true ]] || ! scheduler_owns_slot "$current_scheduler" "$active" ||
+            if { [[ $shared_scheduling == false && $retiring_legacy == false ]] &&
+                { [[ $resuming != true ]] || ! scheduler_owns_slot "$current_scheduler" "$active"; }; } ||
                 ! "${compose[@]}" --profile blue-green start "$active" ||
                 ! wait_until 180 health "$active_port"; then
                 echo "The previous slot is unavailable. The pending deployment was kept." >&2
@@ -302,6 +308,11 @@ while :; do
     recovery=false
     candidate_started=false
     switch_started=false
+    retiring_legacy=false
+    shared_scheduling=false
+    if [[ -f $shared_scheduler_file ]]; then
+        shared_scheduling=true
+    fi
 
     if [[ -f $pending_file ]]; then
         read -r active_port recorded_slot recorded_image extra < "$pending_file" ||
@@ -327,9 +338,11 @@ while :; do
         [[ $resuming == true ]] || fail "There is no pending deployment to replace."
         [[ $requested_image != "$DEPLOY_IMAGE" ]] || fail "Set DEPLOY_IMAGE to a different digest to replace the pending deployment."
         [[ $live_port == "$active_port" ]] || fail "Nginx is routing to the candidate. The pending deployment was kept."
-        current_scheduler=$(scheduler_slot) || fail "Could not read the scheduler slot. The pending deployment was kept."
-        [[ -z $current_scheduler || $current_scheduler == "$active" ]] ||
-            fail "The previous slot does not own scheduling. The pending deployment was kept."
+        if [[ $shared_scheduling == false ]]; then
+            current_scheduler=$(scheduler_slot) || fail "Could not read the scheduler slot. The pending deployment was kept."
+            [[ -z $current_scheduler || $current_scheduler == "$active" ]] ||
+                fail "The previous slot does not own scheduling. The pending deployment was kept."
+        fi
         health "$active_port" || fail "The previous slot is unavailable. The pending deployment was kept."
         prepare_deployment
         resuming=false
@@ -353,21 +366,36 @@ while :; do
                 fail "The running candidate does not match the pending image."
             candidate_started=true
         fi
-    else
-        # 공개 API 경로 검증 후 이전 배포 컨테이너 사전 정리
-        if [[ $recovery == false && $active != app ]]; then
-            "${compose[@]}" stop app "$next"
-            activate_scheduler "$active"
+        if [[ $live_port == "$next_port" ]]; then
+            switch_started=true
         fi
-        record_deployment
+        trap rollback EXIT
     fi
 
-    trap rollback EXIT
-    if [[ $live_port == "$next_port" ]]; then
-        switch_started=true
-    fi
     if [[ -z $candidate ]]; then
         "${compose[@]}" pull "$next"
+        candidate_scheduler=$(docker image inspect -f "$scheduler_label" "$DEPLOY_IMAGE")
+    else
+        candidate_scheduler=$(docker inspect -f "$scheduler_label" "$candidate")
+    fi
+    if [[ $shared_scheduling == true && $candidate_scheduler != mysql-shedlock ]]; then
+        fail "Shared scheduling requires an image with MySQL ShedLock support."
+    fi
+    if [[ $shared_scheduling == false && $candidate_scheduler == mysql-shedlock ]]; then
+        retiring_legacy=true
+    fi
+    if [[ $resuming == false ]]; then
+        # 이미지와 공개 API 경로 검증 후 이전 배포 컨테이너 사전 정리
+        if [[ $recovery == false && $active != app ]]; then
+            "${compose[@]}" stop app "$next"
+            if [[ $shared_scheduling == false ]]; then
+                activate_scheduler "$active"
+            fi
+        fi
+        record_deployment
+        trap rollback EXIT
+    fi
+    if [[ -z $candidate ]]; then
         candidate_started=true
         "${compose[@]}" up -d --no-deps --force-recreate --pull never "$next"
     fi
@@ -387,36 +415,57 @@ while :; do
     fi
     wait_until 20 public_api_routes_to "$next" || fail "The public API is not serving the candidate after the switch."
 
-    # 공개 API 전환 이후 스케줄러 인계 및 배포 기록 유지
-    trap - EXIT
     previous_apps=("$active")
     if [[ $active != app && ( $resuming == true || $recovery == true ) ]]; then
         previous_apps+=(app)
     fi
-    current_scheduler=$(scheduler_slot) || fail "Could not read the scheduler slot in $scheduler_file."
-    if [[ $current_scheduler == "$next" ]]; then
-        "${compose[@]}" stop "${previous_apps[@]}"
-    else
-        previous_scheduler=
-        if [[ $resuming == true ]] && scheduler_owns_slot "$current_scheduler" "$active"; then
-            previous_scheduler=$active
-        else
-            running_previous=$("${compose[@]}" --profile blue-green ps --status running --services "${previous_apps[@]}")
-            if [[ $current_scheduler == "$active" && $'\n'$running_previous$'\n' == *$'\n'"$active"$'\n'* ]]; then
-                previous_scheduler=$active
-            elif [[ $'\n'$running_previous$'\n' == *$'\n'app$'\n'* ]]; then
-                previous_scheduler=app
-            fi
+    if [[ $retiring_legacy == true ]]; then
+        # 레거시 app과 다른 블루그린 슬롯이 모두 내려간 후에만 공유 실행을 허용
+        previous_apps=(app app-green)
+        if [[ $next == app-green ]]; then
+            previous_apps=(app app-blue)
         fi
-        scheduler_marker=
-        trap restore_scheduler EXIT
-        scheduler_marker=$(stage_scheduler_marker "$next") ||
-            fail "Could not prepare the scheduler marker. The pending deployment was kept."
         "${compose[@]}" stop "${previous_apps[@]}"
-        mv -fT -- "$scheduler_marker" "$scheduler_file"
+        if ! health "$next_port" || ! public_api_routes_to "$next"; then
+            fail "Candidate failed after stopping legacy app containers."
+        fi
+        # 배포 기록을 원자적으로 옮겨 재시도가 구버전을 다시 시작하는 구간을 제거
+        mv -fT -- "$pending_file" "$shared_scheduler_file"
+    elif [[ $shared_scheduling == true ]]; then
+        "${compose[@]}" stop "${previous_apps[@]}"
+        if ! health "$next_port" || ! public_api_routes_to "$next"; then
+            fail "Candidate failed after stopping the previous slot."
+        fi
+        rm -f -- "$pending_file"
+    else
+        # 전환 전에 남아 있던 구버전 대기 배포를 마무리
         trap - EXIT
+        current_scheduler=$(scheduler_slot) || fail "Could not read the scheduler slot in $scheduler_file."
+        if [[ $current_scheduler == "$next" ]]; then
+            "${compose[@]}" stop "${previous_apps[@]}"
+        else
+            previous_scheduler=
+            if [[ $resuming == true ]] && scheduler_owns_slot "$current_scheduler" "$active"; then
+                previous_scheduler=$active
+            else
+                running_previous=$("${compose[@]}" --profile blue-green ps --status running --services "${previous_apps[@]}")
+                if [[ $current_scheduler == "$active" && $'\n'$running_previous$'\n' == *$'\n'"$active"$'\n'* ]]; then
+                    previous_scheduler=$active
+                elif [[ $'\n'$running_previous$'\n' == *$'\n'app$'\n'* ]]; then
+                    previous_scheduler=app
+                fi
+            fi
+            scheduler_marker=
+            trap restore_scheduler EXIT
+            scheduler_marker=$(stage_scheduler_marker "$next") ||
+                fail "Could not prepare the scheduler marker. The pending deployment was kept."
+            "${compose[@]}" stop "${previous_apps[@]}"
+            mv -fT -- "$scheduler_marker" "$scheduler_file"
+        fi
+        trap - EXIT
+        rm -f -- "$pending_file"
     fi
-    rm -f -- "$pending_file"
+    trap - EXIT
     echo "Deployment complete. $next is serving traffic on $next_port."
 
     [[ $DEPLOY_IMAGE != "$requested_image" ]] || break

@@ -14,9 +14,9 @@ import org.junit.jupiter.api.io.TempDir;
 class DeploymentSchedulingConfigTest {
 
     @Test
-    void standbySkipsTaskButKeepsItsScheduleUntilActivated(@TempDir Path directory) throws Exception {
-        Path activeSlot = directory.resolve("active-slot");
-        var scheduler = new DeploymentSchedulingConfig.ActiveSlotScheduler("app-green", activeSlot);
+    void migrationSkipsTasksUntilSharedSchedulingIsCommitted(@TempDir Path directory) throws Exception {
+        Path sharedScheduling = directory.resolve("scheduling-shared");
+        var scheduler = new DeploymentSchedulingConfig.SharedLockScheduler(sharedScheduling);
         var invocations = new CountDownLatch(1);
         var skippedFirings = new CountDownLatch(3);
         scheduler.initialize();
@@ -28,7 +28,11 @@ class DeploymentSchedulingConfigTest {
             assertThat(skippedFirings.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(invocations.getCount()).isEqualTo(1);
 
-            Files.writeString(activeSlot, "app-green\n");
+            Files.writeString(directory.resolve("active-slot"), "app-green\n");
+            assertThat(invocations.getCount()).isEqualTo(1);
+
+            Path pending = Files.createFile(directory.resolve("pending-switch"));
+            Files.move(pending, sharedScheduling);
 
             assertThat(invocations.await(5, TimeUnit.SECONDS)).isTrue();
         } finally {
