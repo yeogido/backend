@@ -31,6 +31,7 @@
 - Spring Security
 - QueryDSL
 - Flyway
+- ShedLock
 - Gradle
 
 ### Database & Cache
@@ -47,6 +48,7 @@
 - AWS Lambda
 - Nginx
 - Docker
+- Docker Compose
 - Docker Hub
 
 ### CI/CD
@@ -140,30 +142,9 @@ Nginx 트래픽 전환
 공개 API 검증 및 구버전 종료
 ```
 
-`main`에 변경이 반영되면 GitHub Actions가 EC2에 블루그린 방식으로 배포합니다. 전환 검증에 실패하면 롤백을 시도하며, 중단된 배포는 재실행하면 이어집니다.
+`main` 브랜치에 변경이 반영되면 Docker Compose와 Nginx를 활용한 Blue-Green 방식의 무중단 배포를 수행합니다. 전환 검증에 실패하면 롤백을 시도합니다.
 
-운영 환경에는 `HEALTH_CHECK_URL` 시크릿, 프록시의 `deploymentProbe` 쿼리 및 `X-Yeogido-Deployment-Probe` 응답 헤더 전달, [배포 스크립트](deploy/blue-green.sh)의 업스트림 교체 명령에 대한 비대화형 sudo 권한이 필요합니다.
-
-정기 작업은 작업별 MySQL ShedLock으로 동시 실행을 제어합니다. 최초 배포부터 ShedLock을 지원하는 릴리스 이미지 다이제스트를 사용합니다. 최초 전환에서는 Nginx 전환을 검증하고 구버전 컨테이너가 모두 종료된 뒤 `.deploy/scheduling-shared`가 생성됩니다. 이후 배포에서는 두 슬롯이 같은 락을 사용하며, 이 상태 파일을 유지합니다.
-
-#### 실패한 대기 배포 교체
-
-레거시 `app`이 아직 공개 API를 처리하는 환경에서 실행 중인 후보를 교체하거나 정리하려면 Nginx 설정을 한 번 추가합니다.
-
-1. [맵 설정](deploy/nginx-legacy-probe-map.conf)을 `/etc/nginx/conf.d/yeogido-legacy-probe-map.conf`로 복사합니다. 이 파일은 `http` 컨텍스트에서 로드되어야 합니다.
-2. [헤더 설정](deploy/nginx-legacy-probe.conf)을 `/etc/nginx/snippets/yeogido-legacy-probe.conf`로 복사합니다. 공개 HTTPS `/api/v1/terms` 요청을 프록시하는 기존 `location`에 `include /etc/nginx/snippets/yeogido-legacy-probe.conf;`를 추가합니다. 해당 위치에서 적용되던 `add_header`와 `proxy_hide_header` 설정을 함께 유지합니다.
-3. `sudo nginx -t`로 확인한 뒤 `sudo nginx -s reload`를 실행합니다. 중간 프록시가 있으면 `deploymentProbe` 쿼리와 `X-Yeogido-Legacy-Deployment-Probe` 응답 헤더를 전달해야 합니다.
-
-기록된 이미지가 계속 실패하면 EC2에서 아래 명령으로 대기 중인 배포를 새 이미지 다이제스트로 교체할 수 있습니다. `HEALTH_CHECK_URL`에는 운영 배포와 같은 값을 사용합니다.
-
-```bash
-cd /home/ubuntu/app
-DEPLOY_IMAGE='<이미지 저장소>@sha256:<새 이미지 다이제스트>' \
-HEALTH_CHECK_URL='https://<운영 API 호스트>' \
-bash deploy/blue-green.sh --replace-pending
-```
-
-스크립트는 Nginx가 이전 슬롯을 가리키고 이전 슬롯의 헬스와 공개 API 응답이 정상일 때 기록을 교체합니다. 첫 블루그린 전환에서 두 컨테이너가 실행 중이면, 새 요청값이 들어간 Nginx 응답 헤더로 레거시 `app`이 공개 요청을 처리 중임을 확인합니다. 헤더 설정이 없는 환경에서는 처음부터 `app`만 실행 중인 경우 기존 확인 경로를 사용할 수 있습니다. 후보가 트래픽을 받을 가능성이 있거나 확인에 실패하면 기존 기록을 유지합니다.
+배포 중 스케줄러의 동시 실행은 ShedLock 기반의 MySQL 분산 락으로 방지합니다.
 
 ---
 
