@@ -1,0 +1,51 @@
+// "existing"을 운영 remote_write 컴포넌트 이름으로 교체
+prometheus.scrape "yeogido_jvm" {
+  targets = [{
+    "__address__" = "127.0.0.1:8080",
+    "service" = "yeogido",
+    "slot" = "app",
+  }]
+  job_name        = "yeogido-jvm"
+  metrics_path    = "/actuator/prometheus"
+  scrape_interval = "30s"
+  scrape_timeout  = "5s"
+
+  basic_auth {
+    username      = "alloy"
+    password_file = "/etc/alloy/yeogido-prometheus-password"
+  }
+
+  forward_to = [prometheus.relabel.yeogido_jvm.receiver]
+}
+
+prometheus.relabel "yeogido_jvm" {
+  forward_to = [prometheus.remote_write.existing.receiver]
+  rule {
+    source_labels = ["__name__"]
+    regex         = "up|scrape_.*|jvm_(memory|gc|threads|buffer)_.*|process_uptime_seconds|process_start_time_seconds"
+    action        = "keep"
+  }
+}
+
+// 기존 호스트 수집에 메모리 지표가 없는 경우에만 컴포넌트 추가
+// 기존 unix exporter 사용 시 누락된 수집기만 활성화
+prometheus.exporter.unix "yeogido_memory" {
+  set_collectors = ["meminfo", "vmstat", "pressure", "diskstats"]
+}
+
+prometheus.scrape "yeogido_host_memory" {
+  targets         = prometheus.exporter.unix.yeogido_memory.targets
+  job_name        = "yeogido-host-memory"
+  scrape_interval = "15s"
+  scrape_timeout  = "5s"
+  forward_to      = [prometheus.relabel.yeogido_host_memory.receiver]
+}
+
+prometheus.relabel "yeogido_host_memory" {
+  forward_to = [prometheus.remote_write.existing.receiver]
+  rule {
+    source_labels = ["__name__"]
+    regex         = "up|scrape_.*|node_memory_(MemTotal|MemAvailable|SwapTotal|SwapFree|SwapCached)_bytes|node_vmstat_(pswpin|pswpout|pgmajfault|oom_kill)|node_pressure_(memory|io)_.*|node_disk_(io_time_seconds_total|read_bytes_total|written_bytes_total)"
+    action        = "keep"
+  }
+}
