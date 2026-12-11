@@ -4,20 +4,30 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yeogido.backend.domain.course.client.CourseEmbeddingClient;
 import com.yeogido.backend.domain.course.embedding.entity.CourseEmbedding;
 import com.yeogido.backend.domain.course.embedding.repository.CourseEmbeddingDocumentRepository;
 import com.yeogido.backend.domain.course.embedding.repository.CourseEmbeddingDocumentRepository.CourseDocument;
 import com.yeogido.backend.domain.course.embedding.repository.CourseEmbeddingRepository;
+import com.yeogido.backend.domain.course.embedding.repository.CourseEmbeddingVectorRepository;
+import com.yeogido.backend.domain.course.embedding.repository.CourseEmbeddingVectorRepository.VectorChanges;
+import com.yeogido.backend.domain.course.embedding.repository.CourseEmbeddingVectorRepository.VectorVersion;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -30,6 +40,7 @@ class CourseEmbeddingIndexServiceTest {
 
     private final CourseEmbeddingDocumentRepository documents = mock(CourseEmbeddingDocumentRepository.class);
     private final CourseEmbeddingRepository embeddings = mock(CourseEmbeddingRepository.class);
+    private final CourseEmbeddingVectorRepository vectorRepository = mock(CourseEmbeddingVectorRepository.class);
     private final CourseEmbeddingClient client = mock(CourseEmbeddingClient.class);
     private final ObjectMapper mapper = new ObjectMapper();
     private CourseEmbeddingIndexService service;
@@ -116,14 +127,101 @@ class CourseEmbeddingIndexServiceTest {
 
     @Test
     void readsOnlyCurrentModelDimensionsAndSkipsMalformedVectors() {
-        when(embeddings.findActiveVectors("model", 2)).thenReturn(List.of(
-                row(1, "hash", "[0.6,0.8]"), row(2, "hash", "[]"), row(3, "hash", "[0,0]"),
-                row(4, "hash", "[1e999,0]"), row(5, "hash", "[true,0]")));
+        var versions = List.of(
+                new VectorVersion(1L, "one"), new VectorVersion(2L, "two"), new VectorVersion(3L, "three"),
+                new VectorVersion(4L, "four"), new VectorVersion(5L, "five"));
+        mockVectorChanges(versions, Map.of(1L, "[0.6,0.8]", 2L, "[]", 3L, "[0,0]", 4L, "[1e999,0]", 5L, "[true,0]"));
 
         var result = service.findIndexedVectors();
         assertThat(result).extracting(CourseEmbeddingIndexService.IndexedVector::courseId).containsExactly(1L);
         assertThat(result.getFirst().vector()).containsExactly(0.6, 0.8);
         assertThatThrownBy(() -> result.getFirst().vector().add(2.0)).isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void readsOnlyVersionsOnCacheHitAndDecodesOutsideTransaction() throws Exception {
+        var factory = spy(new JsonFactory());
+        service = new CourseEmbeddingIndexService(documents, embeddings, vectorRepository, client, new ObjectMapper(factory),
+                new TestTransactionManager(), 20, 100);
+        doAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return invocation.callRealMethod();
+        }).when(factory).createParser("[0.6,0.8]");
+        var versions = List.of(new VectorVersion(1L, "one"));
+        when(vectorRepository.findActiveVectorVersions("model", 2)).thenReturn(versions);
+        when(vectorRepository.loadVectorChanges(eq("model"), eq(2), any())).thenAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return new VectorChanges(versions, Map.of(1L, "[0.6,0.8]"));
+        });
+
+        var cold = service.findIndexedVectors();
+        assertThat(cold).containsExactly(new CourseEmbeddingIndexService.IndexedVector(1L, List.of(0.6, 0.8)));
+        verify(factory).createParser("[0.6,0.8]");
+        clearInvocations(vectorRepository, factory);
+
+        assertThat(service.findIndexedVectors()).isEqualTo(cold);
+        verify(vectorRepository).findActiveVectorVersions("model", 2);
+        verifyNoMoreInteractions(vectorRepository);
+        verifyNoInteractions(embeddings, factory);
+    }
+
+    @Test
+    void reloadsChangedPayloadAndEvictsMissingCourse() {
+        var unchanged = new VectorVersion(1L, "one");
+        var oldVersion = new VectorVersion(2L, "two");
+        var removed = new VectorVersion(3L, "three");
+        mockVectorChanges(List.of(unchanged, oldVersion, removed), Map.of(1L, "[0.6,0.8]", 2L, "[0,1]", 3L, "[1,0]"));
+
+        assertThat(service.findIndexedVectors()).extracting(CourseEmbeddingIndexService.IndexedVector::courseId)
+                .containsExactly(1L, 2L, 3L);
+
+        var changed = new VectorVersion(2L, "updated");
+        var current = List.of(unchanged, changed);
+        when(vectorRepository.findActiveVectorVersions("model", 2)).thenReturn(current);
+        when(vectorRepository.loadVectorChanges(eq("model"), eq(2), any())).thenAnswer(invocation -> {
+            Predicate<VectorVersion> cached = invocation.getArgument(2);
+            assertThat(cached.test(unchanged)).isTrue();
+            assertThat(cached.test(changed)).isFalse();
+            return new VectorChanges(current, Map.of(2L, "[0.8,0.6]"));
+        });
+        clearInvocations(vectorRepository);
+
+        assertThat(service.findIndexedVectors()).containsExactly(
+                new CourseEmbeddingIndexService.IndexedVector(1L, List.of(0.6, 0.8)),
+                new CourseEmbeddingIndexService.IndexedVector(2L, List.of(0.8, 0.6)));
+        verify(vectorRepository).loadVectorChanges(eq("model"), eq(2), any());
+    }
+
+    @Test
+    void remembersInvalidPayloadUntilItsDigestChanges() {
+        mockVectorChanges(List.of(new VectorVersion(1L, "invalid")), Map.of(1L, "[true,0]"));
+
+        assertThat(service.findIndexedVectors()).isEmpty();
+        clearInvocations(vectorRepository);
+        assertThat(service.findIndexedVectors()).isEmpty();
+        verify(vectorRepository).findActiveVectorVersions("model", 2);
+        verifyNoMoreInteractions(vectorRepository);
+
+        mockVectorChanges(List.of(new VectorVersion(1L, "fixed")), Map.of(1L, "[1,0]"));
+
+        assertThat(service.findIndexedVectors()).containsExactly(
+                new CourseEmbeddingIndexService.IndexedVector(1L, List.of(1.0, 0.0)));
+    }
+
+    @Test
+    void rereadsPayloadWhenDigestIsUnavailable() {
+        var unversioned = new VectorVersion(1L, null);
+        mockVectorChanges(List.of(unversioned), Map.of(1L, "[1,0]"));
+
+        assertThat(service.findIndexedVectors()).containsExactly(
+                new CourseEmbeddingIndexService.IndexedVector(1L, List.of(1.0, 0.0)));
+        when(vectorRepository.loadVectorChanges(eq("model"), eq(2), any())).thenAnswer(invocation -> {
+            Predicate<VectorVersion> cached = invocation.getArgument(2);
+            assertThat(cached.test(unversioned)).isFalse();
+            return new VectorChanges(List.of(unversioned), Map.of(1L, "[0,1]"));
+        });
+        assertThat(service.findIndexedVectors()).containsExactly(
+                new CourseEmbeddingIndexService.IndexedVector(1L, List.of(0.0, 1.0)));
     }
 
     @Test
@@ -166,11 +264,12 @@ class CourseEmbeddingIndexServiceTest {
         when(client.isEnabled()).thenReturn(false);
         assertThat(service.reindexNextBatch()).isZero();
         assertThat(service.findIndexedVectors()).isEmpty();
-        verifyNoInteractions(documents, embeddings);
+        verifyNoInteractions(documents, embeddings, vectorRepository);
     }
 
     private CourseEmbeddingIndexService indexService(int batch) {
-        return new CourseEmbeddingIndexService(documents, embeddings, client, mapper, new TestTransactionManager(), batch, 100);
+        return new CourseEmbeddingIndexService(documents, embeddings, vectorRepository, client, mapper,
+                new TestTransactionManager(), batch, 100);
     }
 
     private CourseDocument document(long id, String hash) {
@@ -179,6 +278,12 @@ class CourseEmbeddingIndexServiceTest {
 
     private CourseEmbedding row(long id, String hash, String vector) {
         return new CourseEmbedding(id, "model", 2, hash, vector, LocalDateTime.now());
+    }
+
+    private void mockVectorChanges(List<VectorVersion> versions, Map<Long, String> payloads) {
+        when(vectorRepository.findActiveVectorVersions("model", 2)).thenReturn(versions);
+        when(vectorRepository.loadVectorChanges(eq("model"), eq(2), any()))
+                .thenReturn(new VectorChanges(versions, payloads));
     }
 
     private static class TestTransactionManager extends AbstractPlatformTransactionManager {
