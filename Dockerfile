@@ -1,5 +1,7 @@
 FROM eclipse-temurin:21-jre
 
+LABEL com.yeogido.backend.scheduler=mysql-shedlock
+
 WORKDIR /app
 
 COPY build/libs/*.jar app.jar

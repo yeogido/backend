@@ -3,6 +3,7 @@ package com.yeogido.backend.domain.content.scheduler;
 import com.yeogido.backend.domain.content.service.TourContentSyncService;
 import com.yeogido.backend.global.logging.ScheduledExecution;
 import lombok.RequiredArgsConstructor;
+import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -21,6 +22,7 @@ public class TourContentSyncScheduler {
     private final TourContentSyncService tourContentSyncService;
 
     @Scheduled(cron = "${app.tour-api.sync-cron:0 0 4 * * *}")
+    @SchedulerLock(name = "tour.content.sync", lockAtMostFor = "30m", lockAtLeastFor = "1s")
     public void synchronizeTourContents() {
         try (var execution = ScheduledExecution.start("tour.content.sync")) {
             try {

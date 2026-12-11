@@ -9,6 +9,7 @@ import com.yeogido.backend.global.logging.ScheduledExecution;
 import com.yeogido.backend.global.logging.SafeLogDetails;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.data.domain.PageRequest;
@@ -28,6 +29,7 @@ public class PlaceOverviewPendingScheduler {
 
   @Scheduled(fixedDelayString = "${app.place-overview.pending.fixed-delay-ms:60000}",
       initialDelayString = "${app.place-overview.pending.fixed-delay-ms:60000}")
+  @SchedulerLock(name = "place.overview.pending")
   public void enrichPendingOverviews() {
     try (var execution = ScheduledExecution.start("placeOverviewPending")) {
       try {
