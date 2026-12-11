@@ -7,6 +7,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -16,10 +17,10 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
 @SpringBootTest(classes = PrometheusSecurityTest.TestApplication.class, properties = {
-        "OBSERVABILITY_PROMETHEUS_ENABLED=true",
         "OBSERVABILITY_PROMETHEUS_PASSWORD=test-scrape-password",
         "management.health.redis.enabled=false",
         "management.health.mail.enabled=false"
@@ -32,14 +33,28 @@ class PrometheusSecurityTest {
     MockMvc mvc;
 
     @Test
-    void requiresValidCredentialsAndExposesJvmMetrics() throws Exception {
-        mvc.perform(get("/actuator/prometheus"))
-                .andExpect(status().isUnauthorized());
-        mvc.perform(get("/actuator/prometheus").header("Authorization", basic("alloy:wrong")))
-                .andExpect(status().isUnauthorized());
+    void keepsPrometheusDisabledByDefault() throws Exception {
         mvc.perform(get("/actuator/prometheus").header("Authorization", basic("alloy:test-scrape-password")))
-                .andExpect(status().isOk())
-                .andExpect(content().string(containsString("jvm_memory_used_bytes")));
+                .andExpect(status().isNotFound());
+    }
+
+    @Nested
+    @TestPropertySource(properties = "OBSERVABILITY_PROMETHEUS_ENABLED=true")
+    class EnabledExporter {
+
+        @Autowired
+        MockMvc enabledMvc;
+
+        @Test
+        void requiresValidCredentialsAndExposesJvmMetrics() throws Exception {
+            enabledMvc.perform(get("/actuator/prometheus"))
+                    .andExpect(status().isUnauthorized());
+            enabledMvc.perform(get("/actuator/prometheus").header("Authorization", basic("alloy:wrong")))
+                    .andExpect(status().isUnauthorized());
+            enabledMvc.perform(get("/actuator/prometheus").header("Authorization", basic("alloy:test-scrape-password")))
+                    .andExpect(status().isOk())
+                    .andExpect(content().string(containsString("jvm_memory_used_bytes")));
+        }
     }
 
     private static String basic(String credentials) {
