@@ -11,6 +11,9 @@ permissions:
 
 jobs:
   deploy:
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
     runs-on: ubuntu-latest
 
     env:
@@ -55,38 +58,37 @@ jobs:
             type=sha
 
       - name: Build & Push Docker Image
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          labels: com.yeogido.backend.release=true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Copy docker-compose to EC2
+      - name: Copy deployment files to EC2
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USERNAME }}
           key: ${{ secrets.EC2_SSH_KEY }}
-          source: "docker-compose.prod.yml"
+          source: "docker-compose.prod.yml,deploy/blue-green.sh,deploy/nginx-legacy-probe-map.conf,deploy/nginx-legacy-probe.conf"
           target: "/home/ubuntu/app/"
 
       - name: Deploy to EC2
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          DEPLOY_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/yeogido-server@${{ steps.image.outputs.digest }}
+          HEALTH_CHECK_URL: ${{ secrets.HEALTH_CHECK_URL }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USERNAME }}
           key: ${{ secrets.EC2_SSH_KEY }}
+          envs: DEPLOY_IMAGE,HEALTH_CHECK_URL
+          command_timeout: 15m
           script: |
             set -e
-            
             cd /home/ubuntu/app
-
-            docker compose -f docker-compose.prod.yml pull
-
-            docker compose -f docker-compose.prod.yml up -d \
-              --force-recreate \
-              --remove-orphans
-
-            docker image prune -f
+            bash deploy/blue-green.sh

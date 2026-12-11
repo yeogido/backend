@@ -43,3 +43,5 @@ out/
 
 ### VS Code ###
 .vscode/
+# 로컬 블루 그린 배포 상태
+/.deploy/

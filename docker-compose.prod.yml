@@ -1,4 +1,40 @@
+x-slot: &slot
+  image: ${DEPLOY_IMAGE:-yeogido/yeogido-server:latest}
+  profiles: [blue-green]
+  restart: unless-stopped
+  env_file: .env
+  stop_grace_period: 70s
+  volumes:
+    - ./.deploy:/run/yeogido-deploy:ro
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-slot-environment: &slot-environment
+  SPRING_PROFILES_ACTIVE: prod
+  TZ: Asia/Seoul
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+
 services:
+  app-blue:
+    <<: *slot
+    environment:
+      <<: *slot-environment
+      APP_DEPLOYMENT_SLOT: app-blue
+    ports:
+      - "127.0.0.1:8081:8080"
+
+  app-green:
+    <<: *slot
+    environment:
+      <<: *slot-environment
+      APP_DEPLOYMENT_SLOT: app-green
+    ports:
+      - "127.0.0.1:8082:8080"
+
   app:
     image: yeogido/yeogido-server:latest
     container_name: yeogido-server

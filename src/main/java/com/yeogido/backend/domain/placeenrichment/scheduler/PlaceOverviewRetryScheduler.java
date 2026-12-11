@@ -10,6 +10,7 @@ import com.yeogido.backend.global.logging.SafeLogDetails;
 import java.time.LocalDateTime;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.data.domain.PageRequest;
@@ -29,6 +30,7 @@ public class PlaceOverviewRetryScheduler {
 
   @Scheduled(fixedDelayString = "${app.place-overview.retry.fixed-delay-ms:60000}",
       initialDelayString = "${app.place-overview.retry.fixed-delay-ms:60000}")
+  @SchedulerLock(name = "place.overview.retry")
   public void retryFailedOverviews() {
     try (var execution = ScheduledExecution.start("placeOverviewRetry")) {
       try {

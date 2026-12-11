@@ -31,6 +31,7 @@
 - Spring Security
 - QueryDSL
 - Flyway
+- ShedLock
 - Gradle
 
 ### Database & Cache
@@ -47,6 +48,7 @@
 - AWS Lambda
 - Nginx
 - Docker
+- Docker Compose
 - Docker Hub
 
 ### CI/CD
@@ -127,20 +129,22 @@ Merge
 ### CD
 
 ```text
-develop Merge
-      ↓
-Docker Image Build
-      ↓
-Docker Hub Push
-      ↓
-EC2 Pull
-      ↓
-Deploy
+main Merge
+    ↓
+Docker Image Build & Push
+    ↓
+EC2에서 새 컨테이너 시작
+    ↓
+헬스 체크
+    ↓
+Nginx 트래픽 전환
+    ↓
+공개 API 검증 및 구버전 종료
 ```
 
-현재는 빠른 개발과 QA를 위해 `develop` 브랜치에 Merge되면 개발 서버로 자동 배포합니다.
+`main` 브랜치에 변경이 반영되면 Docker Compose와 Nginx를 활용한 Blue-Green 방식의 무중단 배포를 수행합니다. 전환 검증에 실패하면 롤백을 시도합니다.
 
-`main` 브랜치에는 개발 및 QA를 거쳐 안정성이 확인된 코드만 반영합니다.
+배포 중 스케줄러의 동시 실행은 ShedLock 기반의 MySQL 분산 락으로 방지합니다.
 
 ---
 

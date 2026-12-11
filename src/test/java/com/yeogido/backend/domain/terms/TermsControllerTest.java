@@ -27,7 +27,7 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
-@WebMvcTest(TermsController.class)
+@WebMvcTest(controllers = TermsController.class, properties = "app.deployment.slot=app-blue")
 @Import({SecurityConfig.class, JwtAuthenticationFilter.class})
 class TermsControllerTest {
   @Autowired MockMvc mvc;
@@ -40,8 +40,21 @@ class TermsControllerTest {
     when(terms.currentDocuments()).thenReturn(List.of(new TermsResDTO.Document(1L, TermsType.SERVICE,
       "1.0", "이용약관", "전문", true, LocalDateTime.of(2026, 11, 2, 0, 0))));
     mvc.perform(get("/api/v1/terms")).andExpect(status().isOk())
+      .andExpect(header().doesNotExist("X-Yeogido-Deployment-Probe"))
       .andExpect(jsonPath("$.result[0].content").value("전문"))
       .andExpect(jsonPath("$.result[0].required").value(true));
+  }
+
+  @Test
+  void deploymentProbeIdentifiesTheServingSlotOnThePublicApi() throws Exception {
+    when(terms.currentDocuments()).thenReturn(List.of());
+    mvc.perform(get("/api/v1/terms").queryParam("deploymentProbe", "0123456789abcdef"))
+      .andExpect(status().isOk())
+      .andExpect(header().string("X-Yeogido-Deployment-Probe", "app-blue:0123456789abcdef"))
+      .andExpect(header().string("Cache-Control", "no-store"));
+    mvc.perform(get("/api/v1/terms").queryParam("deploymentProbe", "invalid-nonce"))
+      .andExpect(status().isOk())
+      .andExpect(header().doesNotExist("X-Yeogido-Deployment-Probe"));
   }
 
   @Test
