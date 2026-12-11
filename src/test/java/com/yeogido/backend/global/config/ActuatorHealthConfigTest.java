@@ -29,8 +29,8 @@ class ActuatorHealthConfigTest {
 
         assertThat(binder.bind("management.endpoints.enabled-by-default", Boolean.class).get())
                 .isFalse();
-        assertThat(binder.bind("management.endpoints.web.exposure.include", String.class).get())
-                .isEqualTo("health");
+        assertThat(binder.bind("management.endpoints.web.exposure.include", String.class).get().split(","))
+                .containsExactlyInAnyOrder("health", "prometheus");
         assertThat(binder.bind("management.endpoint.health.enabled", Boolean.class).get())
                 .isTrue();
         assertThat(binder.bind("management.endpoint.health.show-details", String.class).get())

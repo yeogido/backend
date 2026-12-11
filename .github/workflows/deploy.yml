@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      replace_pending:
+        description: "Replace a pending deployment after verification of the previous slot"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -11,6 +17,7 @@ permissions:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     concurrency:
       group: production-deploy
       cancel-in-progress: false
@@ -82,13 +89,18 @@ jobs:
         env:
           DEPLOY_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/yeogido-server@${{ steps.image.outputs.digest }}
           HEALTH_CHECK_URL: ${{ secrets.HEALTH_CHECK_URL }}
+          REPLACE_PENDING: ${{ inputs.replace_pending && 'true' || 'false' }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USERNAME }}
           key: ${{ secrets.EC2_SSH_KEY }}
-          envs: DEPLOY_IMAGE,HEALTH_CHECK_URL
-          command_timeout: 15m
+          envs: DEPLOY_IMAGE,HEALTH_CHECK_URL,REPLACE_PENDING
+          command_timeout: 30m
           script: |
             set -e
             cd /home/ubuntu/app
-            bash deploy/blue-green.sh
+            if [ "$REPLACE_PENDING" = true ]; then
+              bash deploy/blue-green.sh --replace-pending
+            else
+              bash deploy/blue-green.sh
+            fi

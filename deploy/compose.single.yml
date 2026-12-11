@@ -1,0 +1,7 @@
+services:
+  app:
+    image: ${SINGLE_APP_IMAGE:?Set SINGLE_APP_IMAGE to the exact local image reference}
+    pull_policy: never
+    stop_grace_period: 70s
+    ports: !override
+      - "127.0.0.1:8080:8080"
