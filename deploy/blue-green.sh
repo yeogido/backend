@@ -141,7 +141,15 @@ proxy_port() {
         log "check=nginx_route result=$port http=$probe_http"
         return 1
     fi
-    if [[ -n $required_http && $probe_http != "$required_http" ]]; then
+    if [[ $required_http == unavailable ]]; then
+        case "$probe_http" in
+            502|503|504) ;;
+            *)
+                log "check=nginx_route result=unexpected_http port=$port expected_http=unavailable http=$probe_http"
+                return 1
+                ;;
+        esac
+    elif [[ -n $required_http && $probe_http != "$required_http" ]]; then
         log "check=nginx_route result=unexpected_http port=$port expected_http=$required_http http=$probe_http"
         return 1
     fi
@@ -221,6 +229,14 @@ set_route() {
     log "check=nginx_config result=reload_requested port=$1"
 }
 
+wait_for_retry() {
+    local remaining=$(( $1 - SECONDS )) delay=$retry_interval
+    (( remaining > 0 )) || return 1
+    if (( delay > remaining )); then delay=$remaining; fi
+    sleep "$delay"
+    (( SECONDS < $1 ))
+}
+
 wait_until() {
     local timeout=$1 attempt=1
     shift
@@ -230,12 +246,11 @@ wait_until() {
         if "$@"; then
             return 0
         fi
-        if (( SECONDS >= deadline )); then
+        if ! wait_for_retry "$deadline"; then
             log "check=$1 result=deadline_exceeded attempts=$attempt"
             return 1
         fi
         attempt=$((attempt + 1))
-        sleep "$retry_interval"
     done
 }
 
@@ -245,7 +260,7 @@ memory_preflight() {
     [[ $available_kib =~ ^[0-9]+$ ]] || fail "Could not read MemAvailable in kB."
     log "check=memory operation=$operation available_kib=$available_kib required_mib=$required_mib reserve_mib=$reserve_mib candidate_mib=$candidate_mib"
     (( available_kib >= required_mib * 1024 )) ||
-        fail "Insufficient MemAvailable before $operation. Existing traffic was retained."
+        fail "Insufficient MemAvailable before $operation."
 }
 
 collect_host_diagnostics() {
@@ -331,6 +346,21 @@ prepare_deployment() {
     fi
 }
 
+verify_pending_previous() {
+    local status=0
+    if wait_until "$probe_window" health "$active_port"; then
+        proxy_routes_to "$active_port" 200 &&
+            public_api_routes_to "$active" && direct_api_ready "$active_port" "$active" || return 1
+        [[ $active == app ]] || active_api_slot=$active
+        return 0
+    fi
+    # 공개 API와 루프백 양쪽의 업스트림 장애 확인
+    public_api_routes_to "$active" || status=$?
+    (( status == api_unavailable )) || return 1
+    proxy_routes_to "$active_port" unavailable || return 1
+    return "$api_unavailable"
+}
+
 candidate_live() {
     proxy_routes_to "$next_port" 200 && health "$next_port" && public_api_routes_to "$next"
 }
@@ -351,8 +381,7 @@ stabilize_candidate() {
             log "check=candidate_stability attempt=$attempt result=reset"
             consecutive=0
         fi
-        (( SECONDS < deadline )) || return 1
-        sleep "$retry_interval"
+        wait_for_retry "$deadline" || return 1
     done
 }
 
@@ -429,155 +458,188 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-wait_until 90 workers_drained || fail "Previous Nginx workers are still draining."
-live_port=$(proxy_port) || fail "Could not identify the live Nginx upstream."
-active_port=$live_port
-active_api_slot=
-resuming=false
-recovery=false
-candidate_started=false
-switch_started=false
-
-if [[ -f $pending_file ]]; then
-    read -r active_port recorded_slot recorded_image extra < "$pending_file" ||
-        fail "Could not read the pending deployment."
-    [[ -z $extra && $recorded_image =~ $image_pattern ]] || fail "Invalid pending deployment."
-    resuming=true
-fi
-case "$active_port" in
-    8080) active=app; next=app-blue; next_port=8081 ;;
-    8081) active=app-blue; next=app-green; next_port=8082 ;;
-    8082) active=app-green; next=app-blue; next_port=8081 ;;
-    *) fail "Unexpected previous upstream port $active_port." ;;
-esac
-log "check=deployment previous=$active previous_port=$active_port candidate=$next candidate_port=$next_port live_port=$live_port image=$DEPLOY_IMAGE"
-
-if [[ $resuming == true ]]; then
-    [[ $recorded_slot == - || ( $active != app && $recorded_slot == "$active" ) ]] ||
-        fail "Invalid previous API slot in the pending deployment."
-    [[ $live_port == "$active_port" || $live_port == "$next_port" ]] ||
-        fail "The live upstream does not match the pending deployment."
-fi
-if [[ $replace_pending == true ]]; then
-    [[ $resuming == true ]] || fail "There is no pending deployment to replace."
-    [[ $DEPLOY_IMAGE != "$recorded_image" ]] || fail "Set DEPLOY_IMAGE to a different digest to replace the pending deployment."
-    [[ $live_port == "$active_port" ]] || fail "Nginx is routing to the candidate. The pending deployment was kept."
-    wait_until "$probe_window" health "$active_port" || fail "The previous slot is unavailable. The pending deployment was kept."
-    prepare_deployment false
+deploy_image() {
+    local recorded_slot recorded_image extra previous_status redis candidate candidate_scheduler previous_workers
+    local replacing resuming recovery
+    local previous_apps
+    phase=preflight
+    wait_until 90 workers_drained || fail "Previous Nginx workers are still draining."
+    live_port=$(proxy_port) || fail "Could not identify the live Nginx upstream."
+    active_port=$live_port
+    active_api_slot=
     resuming=false
-    log "check=pending_switch action=replace recorded_image=$recorded_image"
-elif [[ $resuming == true ]]; then
-    [[ $DEPLOY_IMAGE == "$recorded_image" ]] ||
-        fail "A different digest is pending. Resume that digest or use --replace-pending after verifying the previous slot."
-    if [[ $live_port == "$active_port" ]]; then
-        wait_until "$probe_window" health "$active_port" || fail "The previous slot is unavailable. The pending deployment was kept."
-        prepare_deployment false
+    recovery=false
+    replacing=false
+    candidate=
+    candidate_started=false
+    switch_started=false
+
+    if [[ -f $pending_file ]]; then
+        read -r active_port recorded_slot recorded_image extra < "$pending_file" ||
+            fail "Could not read the pending deployment."
+        [[ -z $extra && $recorded_image =~ $image_pattern && ${recorded_image%@*} == "${DEPLOY_IMAGE%@*}" ]] ||
+            fail "Invalid pending deployment."
+        resuming=true
     fi
-    log "check=pending_switch action=resume"
-else
-    prepare_deployment true
-fi
+    case "$active_port" in
+        8080) active=app; next=app-blue; next_port=8081 ;;
+        8081) active=app-blue; next=app-green; next_port=8082 ;;
+        8082) active=app-green; next=app-blue; next_port=8081 ;;
+        *) fail "Unexpected previous upstream port $active_port." ;;
+    esac
+    log "check=deployment previous=$active previous_port=$active_port candidate=$next candidate_port=$next_port live_port=$live_port image=$DEPLOY_IMAGE"
 
-redis=$("${compose[@]}" ps -q redis)
-[[ -n $redis && $(docker inspect -f '{{.State.Health.Status}}' "$redis") == healthy ]] ||
-    fail "The existing Compose Redis must be healthy."
-
-candidate=
-if [[ $resuming == true ]]; then
-    candidate=$("${compose[@]}" --profile blue-green ps -q "$next")
-    if [[ -n $candidate ]]; then
-        [[ $(docker inspect -f '{{.Config.Image}}' "$candidate") == "$DEPLOY_IMAGE" ]] ||
-            fail "The running candidate does not match the pending image."
-        [[ $(docker inspect -f '{{.State.Status}}' "$candidate") == running ]] ||
-            fail "The pending candidate is not running. The pending deployment was kept."
-        candidate_started=true
+    if [[ $resuming == true ]]; then
+        [[ $recorded_slot == - || ( $active != app && $recorded_slot == "$active" ) ]] ||
+            fail "Invalid previous API slot in the pending deployment."
+        [[ $live_port == "$active_port" || $live_port == "$next_port" ]] ||
+            fail "The live upstream does not match the pending deployment."
     fi
-    if [[ $live_port == "$next_port" ]]; then
-        [[ $candidate_started == true ]] ||
-            fail "Nginx is routing to the candidate but no matching container is running. The pending deployment was kept."
-        switch_started=true
-    fi
-fi
-
-if [[ -z $candidate ]]; then
-    memory_preflight candidate_pull
-fi
-reconcile_route
-if [[ -z $candidate ]]; then
-    phase=candidate_pull
-    "${compose[@]}" pull "$next" || fail "Could not pull the candidate image."
-    candidate_scheduler=$(docker image inspect -f "$scheduler_label" "$DEPLOY_IMAGE")
-else
-    candidate_scheduler=$(docker inspect -f "$scheduler_label" "$candidate")
-fi
-[[ $candidate_scheduler == mysql-shedlock ]] || fail "The candidate image must support MySQL ShedLock."
-
-if [[ $resuming == false ]]; then
     if [[ $replace_pending == true ]]; then
-        if ! workers_drained || ! proxy_routes_to "$active_port" || ! health "$active_port"; then
-            fail "The previous slot can no longer be verified. The pending deployment was kept."
+        [[ $resuming == true ]] || fail "There is no pending deployment to replace."
+        [[ $DEPLOY_IMAGE != "$recorded_image" ]] || fail "Set DEPLOY_IMAGE to a different digest to replace the pending deployment."
+        [[ $live_port == "$active_port" ]] || fail "Nginx is routing to the candidate. The pending deployment was kept."
+    fi
+
+    if [[ $resuming == true ]]; then
+        candidate=$("${compose[@]}" --profile blue-green ps -q "$next")
+        if [[ -n $candidate ]]; then
+            [[ $(docker inspect -f '{{.Config.Image}}' "$candidate") == "$recorded_image" ]] ||
+                fail "The running candidate does not match the pending image."
+            [[ $(docker inspect -f '{{.State.Status}}' "$candidate") == running ]] ||
+                fail "The pending candidate is not running. The pending deployment was kept."
         fi
-        prepare_deployment false
+
+        previous_status=0
+        if [[ $live_port == "$active_port" ]]; then
+            verify_pending_previous || previous_status=$?
+            if (( previous_status == api_unavailable )); then
+                [[ $replace_pending == false ]] || fail "The previous slot is unavailable. The pending deployment was kept."
+                recovery=true
+                log "check=pending_switch action=recover_unavailable_previous"
+            elif (( previous_status != 0 )); then
+                fail "Unable to prove public API routing to $active. The pending deployment was kept."
+            fi
+        else
+            switch_started=true
+        fi
+
+        if [[ $DEPLOY_IMAGE != "$recorded_image" && $switch_started == false && $recovery == false &&
+            ( -z $candidate || $replace_pending == true ) ]]; then
+            resuming=false
+            replacing=true
+            candidate=
+            log "check=pending_switch action=replace recorded_image=$recorded_image"
+        else
+            if [[ $DEPLOY_IMAGE != "$recorded_image" ]]; then
+                log "check=pending_switch action=resume_before_requested recorded_image=$recorded_image requested_image=$DEPLOY_IMAGE"
+                DEPLOY_IMAGE=$recorded_image
+            fi
+            if [[ -n $candidate ]]; then
+                candidate_started=true
+            elif [[ $switch_started == true ]]; then
+                log "check=pending_switch action=recover_stopped_candidate slot=$next"
+            fi
+            log "check=pending_switch action=resume"
+        fi
+    else
+        prepare_deployment true
     fi
-    if [[ $recovery == false && $active != app ]]; then
-        "${compose[@]}" --profile blue-green stop app "$next" || fail "Could not clean up inactive app slots."
+
+    redis=$("${compose[@]}" ps -q redis)
+    [[ -n $redis && $(docker inspect -f '{{.State.Health.Status}}' "$redis") == healthy ]] ||
+        fail "The existing Compose Redis must be healthy."
+
+    if [[ $resuming == true && $switch_started == true ]]; then
+        rollback_armed=true
     fi
-fi
-if [[ -z $candidate ]]; then
-    phase=candidate_start
-    memory_preflight candidate_start
-    if [[ $resuming == false ]]; then record_deployment; fi
-    rollback_armed=true
-    candidate_started=true
-    "${compose[@]}" up -d --no-deps --force-recreate --pull never "$next" || fail "Could not start the candidate."
-else
-    rollback_armed=true
-fi
 
-phase=candidate_ready
-wait_until 180 health "$next_port" || fail "Candidate failed its health check."
-wait_until "$probe_window" direct_api_ready "$next_port" "$next" || fail "Candidate failed its direct API check."
-
-phase=switch
-if [[ $switch_started == false ]]; then
-    previous_workers=$(worker_pids)
-    [[ -n $previous_workers ]] || fail "Nginx worker processes were not found."
-    switch_started=true
-    set_route "$next_port" || fail "Could not reload Nginx for the candidate."
-    wait_until "$probe_window" proxy_routes_to "$next_port" 200 || fail "Nginx did not switch to a healthy candidate."
-    wait_until "$probe_window" public_api_routes_to "$next" || fail "The public API did not switch to the candidate."
-    wait_until 90 workers_exited "$previous_workers" || fail "Old Nginx workers did not drain."
-fi
-
-phase=stabilize
-stabilize_candidate || fail "Candidate did not stabilize. The previous slot has not been stopped by this deployment."
-
-phase=stop_previous
-previous_apps=("$active")
-if [[ $active != app && ( $resuming == true || $recovery == true ) ]]; then
-    previous_apps+=(app)
-fi
-if [[ ! -f $shared_scheduler_file ]]; then
-    # 최초 전환 시 공유 스케줄링 활성화 전 후보 이외 앱 종료
-    previous_apps=(app app-green)
-    if [[ $next == app-green ]]; then
-        previous_apps=(app app-blue)
+    if [[ -z $candidate ]]; then
+        memory_preflight candidate_pull
     fi
-fi
-log "check=previous_slot action=stop slots=${previous_apps[*]}"
-"${compose[@]}" --profile blue-green stop "${previous_apps[@]}" || fail "Could not stop the previous app containers."
+    reconcile_route
+    if [[ -z $candidate ]]; then
+        phase=candidate_pull
+        "${compose[@]}" pull "$next" || fail "Could not pull the candidate image."
+        candidate_scheduler=$(docker image inspect -f "$scheduler_label" "$DEPLOY_IMAGE")
+    else
+        candidate_scheduler=$(docker inspect -f "$scheduler_label" "$candidate")
+    fi
+    [[ $candidate_scheduler == mysql-shedlock ]] || fail "The candidate image must support MySQL ShedLock."
 
-phase=post_stop
-verify_after_stop || fail "Candidate failed its bounded checks after stopping the previous app containers."
-if [[ -f $shared_scheduler_file ]]; then
-    rm -f -- "$pending_file"
-else
-    # 최초 배포 기록 정리와 공유 스케줄링 활성화의 원자적 처리
-    mv -fT -- "$pending_file" "$shared_scheduler_file"
+    if [[ $resuming == false ]]; then
+        if [[ $replacing == true ]]; then
+            if ! workers_drained || ! verify_pending_previous; then
+                fail "The previous slot can no longer be verified. The pending deployment was kept."
+            fi
+        fi
+        if [[ $recovery == false && $active != app ]]; then
+            "${compose[@]}" --profile blue-green stop app "$next" || fail "Could not clean up inactive app slots."
+        fi
+    fi
+    if [[ -z $candidate ]]; then
+        phase=candidate_start
+        memory_preflight candidate_start
+        if [[ $resuming == false ]]; then record_deployment; fi
+        rollback_armed=true
+        candidate_started=true
+        "${compose[@]}" up -d --no-deps --force-recreate --pull never "$next" || fail "Could not start the candidate."
+    else
+        rollback_armed=true
+    fi
+
+    phase=candidate_ready
+    wait_until 180 health "$next_port" || fail "Candidate failed its health check."
+    wait_until "$probe_window" direct_api_ready "$next_port" "$next" || fail "Candidate failed its direct API check."
+
+    phase=switch
+    if [[ $switch_started == false ]]; then
+        previous_workers=$(worker_pids)
+        [[ -n $previous_workers ]] || fail "Nginx worker processes were not found."
+        switch_started=true
+        set_route "$next_port" || fail "Could not reload Nginx for the candidate."
+        wait_until "$probe_window" proxy_routes_to "$next_port" 200 || fail "Nginx did not switch to a healthy candidate."
+        wait_until "$probe_window" public_api_routes_to "$next" || fail "The public API did not switch to the candidate."
+        wait_until 90 workers_exited "$previous_workers" || fail "Old Nginx workers did not drain."
+    fi
+
+    phase=stabilize
+    stabilize_candidate || fail "Candidate did not stabilize. The previous slot has not been stopped by this deployment."
+
+    phase=stop_previous
+    previous_apps=("$active")
+    if [[ $active != app && ( $resuming == true || $recovery == true ) ]]; then
+        previous_apps+=(app)
+    fi
+    if [[ ! -f $shared_scheduler_file ]]; then
+        # 최초 전환 시 공유 스케줄링 활성화 전 후보 이외 앱 종료
+        previous_apps=(app app-green)
+        if [[ $next == app-green ]]; then
+            previous_apps=(app app-blue)
+        fi
+    fi
+    log "check=previous_slot action=stop slots=${previous_apps[*]}"
+    "${compose[@]}" --profile blue-green stop "${previous_apps[@]}" || fail "Could not stop the previous app containers."
+
+    phase=post_stop
+    verify_after_stop || fail "Candidate failed its bounded checks after stopping the previous app containers."
+    if [[ -f $shared_scheduler_file ]]; then
+        rm -f -- "$pending_file"
+    else
+        # 최초 배포 기록 정리와 공유 스케줄링 활성화의 원자적 처리
+        mv -fT -- "$pending_file" "$shared_scheduler_file"
+    fi
+    rollback_armed=false
+    phase=complete
+    log "check=deployment result=success slot=$next port=$next_port"
+}
+
+requested_image=$DEPLOY_IMAGE
+deploy_image
+if [[ $DEPLOY_IMAGE != "$requested_image" ]]; then
+    DEPLOY_IMAGE=$requested_image
+    deploy_image
 fi
-rollback_armed=false
-phase=complete
-log "check=deployment result=success slot=$next port=$next_port"
 
 if ! docker image prune --all --force --filter 'label=com.yeogido.backend.release=true'; then
     echo "Deployment succeeded, but unused release images could not be pruned." >&2

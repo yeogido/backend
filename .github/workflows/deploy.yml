@@ -95,7 +95,7 @@ jobs:
           username: ${{ secrets.EC2_USERNAME }}
           key: ${{ secrets.EC2_SSH_KEY }}
           envs: DEPLOY_IMAGE,HEALTH_CHECK_URL,REPLACE_PENDING
-          command_timeout: 15m
+          command_timeout: 30m
           script: |
             set -e
             cd /home/ubuntu/app

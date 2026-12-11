@@ -34,7 +34,9 @@ upstream_file = "/etc/nginx/yeogido-upstream.conf"
 
 def record(*event):
     state["events"].append(event)
-    state_file.write_text(json.dumps(state))
+    snapshot = state_file.with_suffix(f".{os.getpid()}.tmp")
+    snapshot.write_text(json.dumps(state))
+    snapshot.replace(state_file)
 
 
 def option(name, default):
@@ -69,7 +71,9 @@ def curl():
     code, exit_code = 200, 0
     scenario = state["scenario"]
     if not state["running"][slot]:
-        code, exit_code = (502, 0) if scope == "proxy" else (0, 7)
+        code, exit_code = (502, 0) if scope != "direct" else (0, 7)
+    if scenario == "ambiguous_previous_outage" and scope == "proxy" and slot == "app":
+        code = 200
     if (
         scenario == "nginx_unhealthy_after_stop"
         and label == ("proxy", "post_stop", "app-blue", "/actuator/health")
@@ -182,8 +186,10 @@ def docker():
         else:
             print("fixture Docker inspection")
         return
-    if "prune" in args or args[0] in ("stats", "ps"):
-        record("docker", "prune" if "prune" in args else args[0])
+    if "prune" in args:
+        record("docker", "prune")
+        return
+    if args[0] in ("stats", "ps"):
         return
     raise RuntimeError(f"unexpected Docker arguments: {args}")
 
@@ -475,17 +481,138 @@ class BlueGreenDeploymentTest(unittest.TestCase):
             for event in state["events"]
         ))
 
+    def test_background_docker_diagnostics_do_not_write_fixture_state(self):
+        result, state, state_dir = self.deploy("nginx_unhealthy_after_stop")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("check=resources end", result.stdout)
+        self.assertNotIn(["docker", "stats"], state["events"])
+        self.assertIn(["docker", "start", ["app"], IMAGE], state["events"])
+        self.assertIn(["docker", "stop", ["app-blue"], IMAGE], state["events"])
+        self.assertFalse(list(state_dir.parent.glob("state.*.tmp")))
+
     def test_resume_matching_pending_with_legacy_serving_and_blue_stopped(self):
         self.assert_success(*self.deploy(pending=IMAGE))
 
-    def test_replace_pending_requires_explicit_different_digest(self):
-        result, state, state_dir = self.deploy(pending=OLD_IMAGE)
+    def test_new_digest_replaces_inactive_pending_after_previous_route_proof(self):
+        for options in ((), ("--replace-pending",)):
+            with self.subTest(options=options):
+                result, state, state_dir = self.deploy(pending=OLD_IMAGE, options=options)
+                self.assert_success(result, state, state_dir)
+                self.assertEqual(state["images"]["app-blue"], IMAGE)
+                events = state["events"]
+                pull = ["docker", "pull", ["app-blue"], IMAGE]
+                self.assertEqual([event for event in events if event[:2] == ["docker", "pull"]], [pull])
+                self.assertTrue(any(
+                    event[:7] == ["curl", "public", "preflight", "app", "/api/v1/terms", 200, 0]
+                    for event in events[:events.index(pull)]
+                ), result.stdout)
+
+    def test_automatic_replacement_rejects_missing_previous_slot_marker(self):
+        result, state, state_dir = self.deploy("legacy_missing", pending=OLD_IMAGE)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assert_no_deploy_mutation(state)
         self.assertEqual((state_dir / "pending-switch").read_text(), f"8080 - {OLD_IMAGE}\n")
-        result, state, state_dir = self.deploy(pending=OLD_IMAGE, options=("--replace-pending",))
+
+    def test_resume_same_digest_before_cutover_when_previous_slot_is_down(self):
+        result, state, state_dir = self.deploy(pending=IMAGE, legacy_running=False)
         self.assert_success(result, state, state_dir)
-        self.assertEqual(state["images"]["app-blue"], IMAGE)
+        self.assertTrue(any(
+            event[:7] == ["curl", "public", "preflight", "app", "/api/v1/terms", 502, 0]
+            for event in state["events"]
+        ), result.stdout)
+
+    def test_replace_pending_explicitly_rejects_down_previous_slot(self):
+        result, state, state_dir = self.deploy(
+            pending=OLD_IMAGE, legacy_running=False, options=("--replace-pending",)
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assert_no_mutating_commands(state["events"])
+        self.assertEqual((state_dir / "pending-switch").read_text(), f"8080 - {OLD_IMAGE}\n")
+
+    def test_same_digest_preserves_pending_when_previous_outage_evidence_disagrees(self):
+        result, state, state_dir = self.deploy(
+            "ambiguous_previous_outage", pending=IMAGE, legacy_running=False
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assert_no_mutating_commands(state["events"])
+        self.assertEqual((state_dir / "pending-switch").read_text(), f"8080 - {IMAGE}\n")
+
+    def test_resume_stopped_candidate_at_live_route_with_exact_pending_digest(self):
+        result, state, state_dir = self.deploy(pending=IMAGE, upstream=8081)
+        self.assert_success(result, state, state_dir)
+        self.assertIn(["docker", "up", ["app-blue"], IMAGE], state["events"])
+        self.assertIn(["curl", "proxy", "switched", "app-blue", "/actuator/health", 502, 0, 1], state["events"])
+
+    def test_low_memory_restores_previous_route_when_nginx_points_to_stopped_candidate(self):
+        result, state, state_dir = self.deploy(pending=IMAGE, upstream=8081, mem_available=150000)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(state["upstream"], 8080)
+        self.assertTrue(state["running"]["app"])
+        self.assertFalse(state["running"]["app-blue"])
+        self.assertFalse((state_dir / "pending-switch").exists())
+        self.assertFalse(any(event[:2] in (["docker", "pull"], ["docker", "up"])
+                             for event in state["events"]))
+
+    def test_resume_refuses_running_candidate_with_wrong_digest(self):
+        result, state, state_dir = self.deploy(
+            pending=IMAGE, upstream=8081, blue_running=True, blue_image=OLD_IMAGE
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assert_no_mutating_commands(state["events"])
+        self.assertEqual((state_dir / "pending-switch").read_text(), f"8080 - {IMAGE}\n")
+
+    def test_new_digest_resumes_live_pending_before_deploying_requested_image(self):
+        for upstream, legacy_running in ((8081, True), (8080, False)):
+            with self.subTest(upstream=upstream, legacy_running=legacy_running):
+                result, state, state_dir = self.deploy(
+                    pending=OLD_IMAGE, upstream=upstream, legacy_running=legacy_running
+                )
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(state["upstream"], 8082)
+                self.assertTrue(state["running"]["app-green"])
+                self.assertFalse(state["running"]["app-blue"])
+                self.assertFalse((state_dir / "pending-switch").exists())
+                self.assertEqual([event for event in state["events"] if event[:2] == ["docker", "up"]], [
+                    ["docker", "up", ["app-blue"], OLD_IMAGE],
+                    ["docker", "up", ["app-green"], IMAGE],
+                ])
+
+    def test_new_digest_does_not_start_if_pending_recovery_fails(self):
+        result, state, state_dir = self.deploy("wrong_nonce", pending=OLD_IMAGE, upstream=8081)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(state["upstream"], 8080)
+        self.assertTrue(state["running"]["app"])
+        self.assertFalse(state["running"]["app-blue"])
+        self.assertFalse((state_dir / "pending-switch").exists())
+        self.assertEqual([event for event in state["events"] if event[:2] == ["docker", "up"]], [
+            ["docker", "up", ["app-blue"], OLD_IMAGE],
+        ])
+
+    def test_retry_window_caps_sleep_and_prevents_a_probe_at_the_deadline(self):
+        script = SCRIPT.read_text()
+        waits = script[script.index("wait_for_retry() {"):script.index("memory_preflight() {")]
+        bash = waits + r'''
+            log() { :; }
+            sleep() {
+                printf 'sleep %s\n' "$1"
+                SECONDS=$((SECONDS + $1))
+            }
+            probe() {
+                printf 'probe %s\n' "$attempts"
+                attempts=$((attempts + 1))
+                (( attempts > 1 ))
+            }
+            retry_interval=5
+            SECONDS=0
+            attempts=0
+            wait_until 1 probe && exit 1
+            attempts=0
+            wait_until 0 probe && exit 2
+            wait_until 0 probe
+        '''
+        result = subprocess.run([shutil.which("bash"), "-c", bash], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["probe 0", "sleep 1", "probe 0", "probe 1"])
 
     def test_replace_pending_refuses_nginx_route_to_candidate(self):
         for blue_running in (False, True):
